@@ -30,12 +30,6 @@ a.persist()
 # DK006: .persist().compute() — persist then immediately compute defeats lazy evaluation
 instant2 = a.persist().compute()
 
-# DK007: da.from_array() without chunks= — single monolithic chunk, no parallelism
-big_array = da.from_array(np.random.rand(10000, 10000))
-
-# This is fine — chunks specified
-chunked = da.from_array(np.random.rand(10000, 10000), chunks=(1000, 1000))
-
 # DK008: .rechunk() inside a for loop — full re-partition every iteration
 for step in range(5):
     a = a.rechunk({0: 200})

@@ -1,6 +1,6 @@
 //! Git diff integration for `xray --diff <REF>`.
 //!
-//! Calls `git diff --name-only --relative --diff-filter=ACMR <REF>` and returns
+//! Calls `git diff --name-only --relative --diff-filter=ACMR -z <REF>` and returns
 //! the subset of changed files xray can lint (`.py`, `.ipynb`).
 //!
 //! `--relative` matters: without it git reports paths from the repository root,
@@ -24,7 +24,10 @@ pub fn changed_python_files(git_ref: &str) -> Result<Vec<String>> {
             "--name-only",
             "--relative",
             "--diff-filter=ACMR",
+            "-z",
+            "--end-of-options",
             git_ref,
+            "--",
         ])
         .output()
         .with_context(
@@ -38,12 +41,17 @@ pub fn changed_python_files(git_ref: &str) -> Result<Vec<String>> {
         ));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_diff_output(&stdout))
+    let stdout = std::str::from_utf8(&output.stdout)
+        .context("git diff returned a filename that is not UTF-8")?;
+    Ok(stdout
+        .split_terminator('\0')
+        .filter(|path| crate::runner::is_lintable_path(path))
+        .map(str::to_owned)
+        .collect())
 }
 
-/// Parse the raw multi-line stdout of `git diff --name-only` into a filtered
-/// list of `.py` paths.  Used for testing without spawning a subprocess.
+/// Filter a newline-delimited list of Git paths. Live Git output uses NULs
+/// so filenames containing whitespace or line breaks are kept intact.
 pub fn parse_diff_output(stdout: &str) -> Vec<String> {
     stdout
         .lines()

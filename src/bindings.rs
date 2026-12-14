@@ -66,11 +66,25 @@ pub struct Bindings {
 impl Bindings {
     /// Walk the tree once, recording what every assignment binds.
     pub fn build(root: Node<'_>, source: &[u8], imports: &ImportContext) -> Self {
+        Self::build_with_previous(root, source, imports, None)
+    }
+
+    /// Carry module-scope bindings through a notebook in document order.
+    pub(crate) fn build_with_previous(
+        root: Node<'_>,
+        source: &[u8],
+        imports: &ImportContext,
+        previous: Option<&Self>,
+    ) -> Self {
         let mut b = Bindings {
             scopes: HashMap::new(),
             root: root.id(),
         };
-        b.scopes.insert(root.id(), Scope::default());
+        let module_scope = previous
+            .and_then(|b| b.scopes.get(&b.root))
+            .cloned()
+            .unwrap_or_default();
+        b.scopes.insert(root.id(), module_scope);
         b.walk(root, root.id(), source, imports);
         b
     }

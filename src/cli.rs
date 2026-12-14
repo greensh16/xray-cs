@@ -16,7 +16,7 @@ pub struct Cli {
     pub command: Option<XrayCommand>,
 
     // ── Lint options (used when no subcommand is given) ──────────────────────
-    /// Python files or glob patterns to analyse (default: **/*.py)
+    /// Python files, notebooks, directories, or glob patterns to analyse
     #[arg(num_args = 0..)]
     pub paths: Vec<String>,
 
@@ -58,7 +58,7 @@ pub struct Cli {
     /// Only lint Python files changed relative to a git ref
     ///
     /// Runs `git diff --name-only --diff-filter=ACMR <REF>` and lints only
-    /// the resulting .py files.  Useful for PR checks without re-linting the
+    /// the resulting .py and .ipynb files. Useful for PR checks without re-linting the
     /// entire codebase.
     ///
     /// Examples:
@@ -67,7 +67,7 @@ pub struct Cli {
     #[arg(long, value_name = "REF")]
     pub diff: Option<String>,
 
-    /// Apply available auto-fixes instead of only reporting them
+    /// Run the auto-fix command (currently no built-in rules write edits)
     ///
     /// Equivalent to `xray fix <paths>`.  Prints a diff of every change.
     #[arg(long)]
@@ -113,8 +113,8 @@ pub struct Cli {
     /// script. Unchanged files are neither re-parsed nor re-checked.
     ///
     /// Pass this when you suspect the cache is wrong — a write that preserved
-    /// both mtime and size is invisible to it — or to time a cold run. The
-    /// cache is still rewritten afterwards; use `xray clean` to delete it.
+    /// both mtime and size is invisible to it — or to time a cold run. Use
+    /// `xray clean` to delete the cache.
     #[arg(long)]
     pub no_cache: bool,
 
@@ -155,11 +155,10 @@ pub enum XrayCommand {
     /// back to the editor in real time.
     Lsp,
 
-    /// Rewrite files in place, applying every available auto-fix
+    /// Apply eligible edits in place
     ///
-    /// Prints a unified diff of each change.  Only rules with a verifiable
-    /// mechanical rewrite are fixed; the rest stay advisory.  Notebooks are
-    /// never rewritten.
+    /// Prints a diff of each change. All built-in rules are currently advisory,
+    /// so this command reports zero edits. Notebooks are never rewritten.
     ///
     /// Examples:
     ///   xray fix src/

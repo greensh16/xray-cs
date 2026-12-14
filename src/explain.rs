@@ -100,19 +100,20 @@ total = ds.sum()",
         severity: "warning",
         domain: "xarray",
         rationale: "\
-xr.open_dataset() and xr.open_mfdataset() load data eagerly into memory when
-called without chunks=.  On HPC systems with multi-TB datasets this causes
-out-of-memory errors and blocks the entire Python process until the read
-completes.  Passing chunks= wraps the array in a dask graph so reads stay
-lazy and distributed.",
+xr.open_dataset() defaults to chunks=None, which uses xarray's lazy indexing
+without Dask. Accessing a variable can materialise it as a NumPy array. That
+works well for small datasets and when slicing before access. For large
+out-of-core workloads, a suitable chunk layout can keep reads and computation
+in a Dask graph. This changes the array type and requires Dask, so choose it
+deliberately. xr.open_mfdataset() already uses Dask-backed arrays by default.",
         bad_example: "\
-ds = xr.open_dataset(\"era5_1979.nc\")           # eager — loads ~4 GB now
-ds_multi = xr.open_mfdataset(\"era5_*.nc\")      # eager — loads all files",
+# This reduction can load the whole variable into memory.
+mean = xr.open_dataset(\"era5_1979.nc\").t2m.mean()",
         good_example: "\
 ds = xr.open_dataset(\"era5_1979.nc\", chunks={\"time\": 24, \"lat\": 181})
-ds_multi = xr.open_mfdataset(\"era5_*.nc\", chunks=\"auto\")",
-        url: Some("https://docs.xarray.dev/en/stable/user-guide/dask.html"),
-        fix_eligible: true,
+mean = ds.t2m.mean().compute()",
+        url: Some("https://docs.xarray.dev/en/stable/generated/xarray.open_dataset.html"),
+        fix_eligible: false,
     },
     ExplainEntry {
         id: "XR002",
@@ -232,19 +233,20 @@ combined = xr.concat(slices, dim=\"time\")   # single pass",
         severity: "warning",
         domain: "xarray",
         rationale: "\
-xr.open_mfdataset opens files one-by-one using the default serial engine
-when parallel=True is not passed.  On large multi-file ensembles (hundreds
-of ERA5 files, for example) this can take minutes where parallel opening
-via dask.delayed would take seconds.  parallel=True is available in all
-xarray versions >= 0.10.",
+xr.open_mfdataset() opens and preprocesses files serially by default.
+With parallel=True, xarray schedules those steps with dask.delayed; the
+backend and scheduler determine whether this speeds up opening many files.
+Preprocessing may run concurrently or outside the calling thread. Keep
+the serial default for callbacks that depend on sequential execution or
+backends for which concurrent opening is unhelpful.",
         bad_example: "\
-ds = xr.open_mfdataset(sorted(glob.glob(\"era5_*.nc\")), chunks=\"auto\")
-# opens ~8760 hourly files serially — can take 5-10 min on Gadi",
+# Default serial open can be slow with thousands of files.
+ds = xr.open_mfdataset(\"era5_*.nc\", chunks=\"auto\")",
         good_example: "\
-ds = xr.open_mfdataset(sorted(glob.glob(\"era5_*.nc\")),
-                       parallel=True, chunks=\"auto\")",
+# After benchmarking the backend and scheduler for this workload:
+ds = xr.open_mfdataset(\"era5_*.nc\", chunks=\"auto\", parallel=True)",
         url: Some("https://docs.xarray.dev/en/stable/generated/xarray.open_mfdataset.html"),
-        fix_eligible: true,
+        fix_eligible: false,
     },
     ExplainEntry {
         id: "XR009",
@@ -252,23 +254,18 @@ ds = xr.open_mfdataset(sorted(glob.glob(\"era5_*.nc\")),
         severity: "warning",
         domain: "xarray",
         rationale: "\
-xr.apply_ufunc with dask='allowed' silently falls back to executing the
-function on the underlying NumPy array when a dask-backed DataArray is
-passed.  This calls dask.compute() internally, collapsing the lazy graph
-and running serial NumPy code.  Use dask='parallelized' to keep execution
-distributed; pair it with output_dtypes=[...] to let xarray infer the
-output chunk layout without executing.",
+This rule is retired. With dask='allowed', xarray passes Dask arrays
+directly to a Dask-aware function. The 'parallelized' mode is for
+functions that work on NumPy chunks. Switching modes can change the
+result of operations that depend on values across chunk boundaries.",
         bad_example: "\
-result = xr.apply_ufunc(np.exp, ds[\"u10\"], dask=\"allowed\")
-# silently collapses the dask graph — runs serial NumPy on full array",
+# A chunkwise cumulative sum starts over at every chunk.
+result = xr.apply_ufunc(lambda a: a.cumsum(), data, dask='parallelized')",
         good_example: "\
-result = xr.apply_ufunc(
-    np.exp, ds[\"u10\"],
-    dask=\"parallelized\",
-    output_dtypes=[ds[\"u10\"].dtype],
-)",
+# Let Dask compute the cumulative sum across chunks.
+result = xr.apply_ufunc(lambda a: a.cumsum(), data, dask='allowed')",
         url: Some("https://docs.xarray.dev/en/stable/generated/xarray.apply_ufunc.html"),
-        fix_eligible: true,
+        fix_eligible: false,
     },
     ExplainEntry {
         id: "XR010",
@@ -437,21 +434,18 @@ r2 = a_hot.mean().compute()",
         severity: "warning",
         domain: "dask",
         rationale: "\
-da.from_array() without chunks= places the entire array in a single
-partition.  A single-chunk array has a graph with no parallelism — every
-operation on it runs in one thread.  Worse, the full array must fit in a
-single worker's memory, losing dask's distributed benefit entirely.  Always
-specify chunks= explicitly.",
+This rule is retired. dask.array.from_array defaults to chunks='auto'.
+The second positional argument also sets chunks, so adding a keyword
+can pass chunks twice. Choose explicit chunks when automatic sizing
+does not fit the workload.",
         bad_example: "\
-import dask.array as da
-import numpy as np
-arr = da.from_array(np.random.rand(50_000, 50_000))
-# one 20 GB chunk — no parallelism possible",
+# TypeError: chunks is passed twice.
+arr = da.from_array(data, (1000, 1000), chunks='auto')",
         good_example: "\
-arr = da.from_array(np.random.rand(50_000, 50_000), chunks=(5_000, 5_000))
-# 100 chunks of 200 MB — can be processed by 100 workers in parallel",
-        url: Some("https://docs.dask.org/en/stable/array-creation.html"),
-        fix_eligible: true,
+arr = da.from_array(data)  # automatic chunking
+arr = da.from_array(data, (1000, 1000))  # explicit positional chunks",
+        url: Some("https://docs.dask.org/en/stable/generated/dask.array.from_array.html"),
+        fix_eligible: false,
     },
     ExplainEntry {
         id: "DK008",
@@ -561,21 +555,21 @@ fill = np.full((512, 512), 0, dtype=np.int16)",
         severity: "warning",
         domain: "numpy/pandas",
         rationale: "\
-Functions from Python's `math` module (sqrt, log, exp, etc.) operate on a
-single scalar.  Inside a loop this means N Python function calls.  NumPy
-ufuncs (np.sqrt, np.log) operate on whole arrays in C — the same work done
-in a single call, with SIMD acceleration.
+Python's math functions operate on scalars. For element-wise array math,
+a NumPy ufunc can process the whole array with a single call. For a scalar
+outside a loop the array-dispatch overhead can make the ufunc slower, so
+this rule only hints outside a loop when the argument looks array-like.
 
-On a genuine scalar outside a loop, math.sqrt is *faster* than the numpy
-ufunc, which pays array-dispatch overhead for one value.  Outside a loop the
-rule therefore fires only when the argument is known to be an array.",
+Check argument and error behaviour before migrating. For example,
+math.log(value, base) takes a logarithm base, whereas the second positional
+argument to np.log is an output array.",
         bad_example: "\
 for val in arr:
     output.append(math.sqrt(val))   # 10 000 Python calls for 10 000 elements",
         good_example: "\
 output = np.sqrt(arr)   # single C call, vectorised",
         url: Some("https://numpy.org/doc/stable/reference/ufuncs.html"),
-        fix_eligible: true,
+        fix_eligible: false,
     },
     ExplainEntry {
         id: "NP005",
@@ -601,10 +595,11 @@ df.loc[5, \"a\"] = 99   # guaranteed to modify the original DataFrame",
         severity: "warning",
         domain: "numpy/pandas",
         rationale: "\
-np.matrix was deprecated in NumPy 1.16 and is scheduled for removal.  It
-has confusing semantics (elementwise * vs matrix multiply, always 2D) that
-differ from ndarray.  All matrix operations are available on plain arrays
-using the @ operator.",
+NumPy discourages np.matrix. It retains two dimensions through operations,
+uses * for matrix multiplication, and uses ** for matrix powers. When
+migrating to ndarray, review shape assumptions and operations on every
+consumer of the matrix. Use @ for matrix multiplication and
+np.linalg.matrix_power for integer powers.",
         bad_example: "\
 mat = np.matrix([[1, 2], [3, 4]])
 result = mat * mat   # matrix multiply — confusing vs np.array",
@@ -612,7 +607,7 @@ result = mat * mat   # matrix multiply — confusing vs np.array",
 arr = np.array([[1, 2], [3, 4]])
 result = arr @ arr   # explicit matrix multiply with @",
         url: Some("https://numpy.org/doc/stable/reference/generated/numpy.matrix.html"),
-        fix_eligible: true,
+        fix_eligible: false,
     },
     ExplainEntry {
         id: "NP007",
@@ -620,8 +615,9 @@ result = arr @ arr   # explicit matrix multiply with @",
         severity: "warning",
         domain: "numpy/pandas",
         rationale: "\
-(a) DataFrame.applymap() was renamed to .map() in pandas 2.1 and will be
-removed in a future release.
+(a) pandas 2.1 introduced .map() for DataFrame and Styler and deprecated
+.applymap(). pandas 3.0 removed .applymap(). Use .map() when the project
+requires pandas 2.1 or later.
 (b) .apply(lambda) inside a for loop applies a Python function element-by-
 element on every iteration, creating an O(rows × iterations) Python overhead.",
         bad_example: "\
@@ -629,10 +625,10 @@ df_out = df.applymap(lambda x: x + 1)   # applymap deprecated
 for col in cols:
     df[col].apply(lambda x: x * 2)       # loop + lambda = very slow",
         good_example: "\
-df_out = df.map(lambda x: x + 1)        # use .map() instead
+df_out = df.map(lambda x: x + 1)        # pandas 2.1+
 df[cols] = df[cols] * 2                  # vectorised — no lambda, no loop",
         url: Some("https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.map.html"),
-        fix_eligible: true,
+        fix_eligible: false,
     },
     // ── IO ────────────────────────────────────────────────────────────────────
     ExplainEntry {
@@ -1057,11 +1053,11 @@ while being billed for all of it.
 
 xray compares n_workers x threads_per_worker against --cpus-per-task /
 ncpus=.  Both sides must be readable literals: a shell variable in the
-directive or a computed worker count produces no finding rather than a guess.",
+directive, an omitted thread count, or a computed count produces no finding.",
         bad_example: "\
 #SBATCH --cpus-per-task=48
 ...
-cluster = LocalCluster(n_workers=4)   # 44 of 48 cores idle, billed anyway",
+cluster = LocalCluster(n_workers=4, threads_per_worker=1)   # 4 slots for 48 cores",
         good_example: "\
 #SBATCH --cpus-per-task=48
 ...
@@ -1105,27 +1101,22 @@ cluster = LocalCluster(n_workers=48, threads_per_worker=1)",
     ExplainEntry {
         id: "JOB003",
         name: "memory-request-unchunked-read",
-        severity: "error",
+        severity: "warning",
         domain: "job",
         rationale: "\
 Requires --job (or [job].script in xray.toml).
 
-XR001 already says an unchunked open_dataset loads eagerly.  This rule says
-something sharper: the job has a hard memory ceiling, written down two files
-away, and an eager read either fits under it or the scheduler kills the job.
-There is no graceful degradation, and the failure arrives after the queue wait
-rather than at submission.
-
-Reported as an error because it is the one JOB rule whose outcome is a dead
-job rather than a wasted allocation.",
+An xarray open_dataset call without Dask chunks can still use lazy indexing.
+Materializing a large result may exceed the scheduler memory limit. The
+necessary memory depends on the dataset and how the script uses it.",
         bad_example: "\
 #SBATCH --mem=190GB
 ...
-ds = xr.open_mfdataset(\"era5_*.nc\")   # eager; OOM-killed if it exceeds 190 GB",
+ds = xr.open_dataset(\"era5.nc\")   # materializing a large result can exceed the limit",
         good_example: "\
 #SBATCH --mem=190GB
 ...
-ds = xr.open_mfdataset(\"era5_*.nc\", chunks={\"time\": 24})   # streams lazily",
+ds = xr.open_dataset(\"era5.nc\", chunks={\"time\": 24})",
         url: Some("https://github.com/greensh16/xray-cs/wiki/Job-Rules#job003"),
         fix_eligible: false,
     },

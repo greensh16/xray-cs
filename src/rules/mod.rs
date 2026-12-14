@@ -103,10 +103,23 @@ pub fn run_all_with_job(
     config: &Config,
     job: Option<&JobScript>,
 ) -> Vec<Diagnostic> {
+    run_all_with_context(file, path, config, job, path)
+}
+
+pub(crate) fn run_all_with_context(
+    file: &ParsedFile,
+    path: &str,
+    config: &Config,
+    job: Option<&JobScript>,
+    project_relative: &str,
+) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     // `[per_file_ignores]` is resolved once per file rather than consulted per
     // diagnostic: the globs are fixed for the whole run.
-    let path_ignores = config.ignores_for_path(path);
+    let mut path_ignores = config.ignores_for_path(path);
+    if project_relative != path {
+        path_ignores.extend(config.ignores_for_path(project_relative));
+    }
     let ignore_all = path_ignores.contains("*");
 
     if file.imports.xarray {

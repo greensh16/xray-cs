@@ -3,9 +3,9 @@ use streaming_iterator::StreamingIterator;
 use tree_sitter::{Query, QueryCursor};
 
 use crate::{
+    bindings::Origin,
     config::Config,
     diagnostic::{Diagnostic, RuleMeta, Severity},
-    fix::Fix,
     parser::{
         ParsedFile, call_module, is_inside_loop, keyword_arg_present_or_unknown, node_text,
         position,
@@ -51,7 +51,7 @@ impl RuleSet for NumpyRules {
                 id: "NP004",
                 name: "math-scalar-fn",
                 severity: Severity::Warning,
-                description: "math.* scalar function — replace with numpy ufunc; Warning in loops, Hint elsewhere",
+                description: "Scalar math.* calls on arrays or in loops may benefit from vectorisation",
             },
             RuleMeta {
                 id: "NP005",
@@ -63,13 +63,13 @@ impl RuleSet for NumpyRules {
                 id: "NP006",
                 name: "matrix-deprecated",
                 severity: Severity::Warning,
-                description: "np.matrix() is deprecated since NumPy 1.16 — use np.array() / np.ndarray instead",
+                description: "np.matrix() is discouraged; migration to ndarray requires checking matrix-specific operations",
             },
             RuleMeta {
                 id: "NP007",
                 name: "applymap-or-apply-lambda-in-loop",
                 severity: Severity::Warning,
-                description: "DataFrame.applymap() is deprecated (use .map()), or .apply(lambda) inside a loop",
+                description: "Deprecated pandas .applymap() or .apply(lambda) inside a loop",
             },
         ]
     }
@@ -263,31 +263,11 @@ impl RuleSet for NumpyRules {
                                 ),
                             )
                         };
-                        let mut diag =
+                        diags.push(
                             Diagnostic::new("NP004", severity, path, line, col, message)
-                                .with_suggestion(format!("Replace with `np.{fn_name}(array)` to operate on the whole array at once"))
-                                .with_fix_hint(format!("np.{fn_name}(array)"))
-                                .with_url("https://github.com/greensh16/xray-cs/wiki/NumPy-Pandas-Rules#np004");
-
-                        // Rewrite `math.sqrt` to whatever *this file* calls
-                        // numpy. Offering `np.sqrt` in a file that imported
-                        // numpy under another name would produce a NameError,
-                        // so the fix is withheld unless the binding is known.
-                        if let Some(alias) = file.imports.binding_for_module("numpy")
-                            && let Some(recv) = node
-                                .child_by_field_name("function")
-                                .and_then(|f| f.child_by_field_name("object"))
-                            && node_text(&recv, source) == "math"
-                        {
-                            diag = diag.with_fix(Fix::new(
-                                &file.source,
-                                recv.start_byte(),
-                                recv.end_byte(),
-                                alias,
-                                format!("replace math.{fn_name} with {alias}.{fn_name}"),
-                            ));
-                        }
-                        diags.push(diag);
+                                .with_suggestion("For element-wise array math, consider vectorising over the whole array. Check the NumPy function's argument and error semantics before migrating.")
+                                .with_url("https://numpy.org/doc/stable/reference/ufuncs.html"),
+                        );
                     }
                 }
 
@@ -331,33 +311,18 @@ impl RuleSet for NumpyRules {
                             continue;
                         }
                         let (line, col) = position(&node);
-                        let mut diag = Diagnostic::new(
+                        diags.push(
+                            Diagnostic::new(
                                 "NP006",
                                 Severity::Warning,
                                 path,
                                 line,
                                 col,
-                                "`np.matrix()` is deprecated since NumPy 1.16 and will be removed in a future release",
+                                "NumPy discourages `np.matrix()`; its multiplication, powers, and shapes behave differently from `ndarray`",
                             )
-                            .with_suggestion("Replace with `np.array(...)` — use `@` for matrix multiplication and `.T` for transpose")
-                            .with_fix_hint("np.array(data)")
-                            .with_url("https://numpy.org/doc/stable/reference/generated/numpy.matrix.html");
-
-                        // Rewrite only the attribute, leaving the receiver and
-                        // arguments exactly as written.
-                        if let Some(attr) = node
-                            .child_by_field_name("function")
-                            .and_then(|f| f.child_by_field_name("attribute"))
-                        {
-                            diag = diag.with_fix(Fix::new(
-                                &file.source,
-                                attr.start_byte(),
-                                attr.end_byte(),
-                                "array",
-                                "replace matrix() with array()",
-                            ));
-                        }
-                        diags.push(diag);
+                            .with_suggestion("When migrating to `ndarray`, review matrix-specific operations. Use `@` for matrix multiplication and `np.linalg.matrix_power` for matrix powers.")
+                            .with_url("https://numpy.org/doc/stable/reference/generated/numpy.matrix.html"),
+                        );
                     }
                 }
 
@@ -367,33 +332,28 @@ impl RuleSet for NumpyRules {
                         .capture_index_for_name("np_applymap_call")
                         .and_then(|i| m.nodes_for_capture_index(i).next())
                     {
+                        let receiver_origin = node
+                            .child_by_field_name("function")
+                            .and_then(|f| f.child_by_field_name("object"))
+                            .and_then(|receiver| {
+                                file.bindings.origin_of(receiver, source, &file.imports)
+                            });
+                        if receiver_origin != Some(Origin::Pandas) {
+                            continue;
+                        }
                         let (line, col) = position(&node);
-                        let mut diag = Diagnostic::new(
+                        diags.push(
+                            Diagnostic::new(
                                 "NP007",
                                 Severity::Warning,
                                 path,
                                 line,
                                 col,
-                                "`.applymap()` is deprecated since pandas 2.1 — it has been renamed to `.map()`",
+                                "pandas deprecated `.applymap()` in 2.1 and removed it in 3.0",
                             )
-                            .with_suggestion("Replace `.applymap(fn)` with `.map(fn)`")
-                            .with_fix_hint(".map(fn)")
-                            .with_url("https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.map.html");
-
-                        // A pure rename: same signature, same semantics.
-                        if let Some(attr) = node
-                            .child_by_field_name("function")
-                            .and_then(|f| f.child_by_field_name("attribute"))
-                        {
-                            diag = diag.with_fix(Fix::new(
-                                &file.source,
-                                attr.start_byte(),
-                                attr.end_byte(),
-                                "map",
-                                "rename applymap() to map()",
-                            ));
-                        }
-                        diags.push(diag);
+                            .with_suggestion("For a pandas DataFrame or Styler, use `.map()` when the project requires pandas 2.1 or later.")
+                            .with_url("https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.map.html"),
+                        );
                     }
                 }
 
@@ -569,8 +529,19 @@ mod tests {
     }
 
     #[test]
-    fn np007a_applymap_anywhere() {
-        assert!(fires("NP007", &format!("{IMPORTS}out = df.applymap(f)\n")));
+    fn np007a_applymap_requires_a_known_pandas_receiver() {
+        assert!(fires(
+            "NP007",
+            &format!("{IMPORTS}df = pd.DataFrame()\nout = df.applymap(f)\n")
+        ));
+        assert!(!fires(
+            "NP007",
+            &format!("{IMPORTS}out = unknown.applymap(f)\n")
+        ));
+        assert!(!fires(
+            "NP007",
+            &format!("{IMPORTS}arr = np.zeros(2)\nout = arr.applymap(f)\n")
+        ));
     }
 
     #[test]
