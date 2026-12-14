@@ -29,7 +29,7 @@ jobs:
             cross: true
 
           # macOS arm64 — Apple Silicon development machines
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
 
           # Windows x86-64 — Windows-based development environments
@@ -62,13 +62,13 @@ jobs:
         run: |
           # QEMU launches the Rust test harness, but binaries spawned by that
           # harness are not routed back through QEMU and exit 127. Run every
-          # architecture-independent test and still compile-check the scenario
-          # suite; the native Linux and macOS jobs execute its child processes.
+          # architecture-independent test and compile-check the process suites.
+          # The native Linux and macOS jobs execute their child processes.
           cross test --target ${{ matrix.target }} --all-features \
             --lib --bins --test integration_tests
           cross test --target ${{ matrix.target }} --all-features --doc
           cross test --target ${{ matrix.target }} --all-features \
-            --test scenario_tests --no-run
+            --test scenario_tests --test reporting_regressions --no-run
 
   # ── Lint / format gate ───────────────────────────────────────────────────────
   lint:

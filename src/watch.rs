@@ -1,8 +1,7 @@
 //! File-watch mode for `xray --watch`.
 //!
-//! On startup, performs a full lint of all matched Python files.  Then it
-//! watches the file system for changes and re-lints any modified `.py` file
-//! as soon as the change is detected.
+//! On startup, lints all selected files. Then it re-lints selected Python
+//! files and notebooks when the file system reports changes.
 //!
 //! Uses the `notify` crate which selects the best OS-level watcher available
 //! (inotify on Linux, kqueue on macOS, FSEvents on macOS 10.7+,
@@ -20,22 +19,20 @@ use notify::{
     Watcher,
 };
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::mpsc,
     time::{Duration, Instant},
 };
 
-use crate::{cli::Cli, config::Config, ignore::IgnorePatterns, runner};
+use crate::{cli::Cli, config::Config, runner};
 
 /// Run the watch loop.  Lints all matching files on start, then re-lints on
-/// every `.py` file-save event.  Blocks until the user presses Ctrl-C.
+/// saves. Blocks until the user presses Ctrl-C.
 pub fn run_watch(cli: &Cli, config: &Config) -> Result<()> {
-    // ── Initial lint ──────────────────────────────────────────────────────────
     eprintln!("xray: starting watch mode (Ctrl-C to stop)");
-    eprintln!("{}", "─".repeat(72));
-    lint_and_print_paths(cli, &collect_watch_paths(cli, config)?, config);
-    eprintln!("{}", "─".repeat(72));
+    let mut watch_cli = cli.clone();
+    watch_cli.stats = false;
 
     // ── Set up file watcher ───────────────────────────────────────────────────
     let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
@@ -53,22 +50,15 @@ pub fn run_watch(cli: &Cli, config: &Config) -> Result<()> {
         Box::new(RecommendedWatcher::new(tx, NotifyConfig::default())?)
     };
 
-    // Determine which paths to watch.  If the user supplied explicit file
-    // paths, watch their parent directories; otherwise watch the roots.
-    let watch_roots = watch_roots(cli);
     let mut registered = 0usize;
-    for root in &watch_roots {
-        // FSEvents can accept a relative path without returning an error but
-        // then fail to deliver events for it. Register canonical roots on all
-        // platforms so backend behavior is consistent.
-        let watch_path = std::fs::canonicalize(root).unwrap_or_else(|_| PathBuf::from(root));
-        let mode = if watch_path.is_file() {
-            RecursiveMode::NonRecursive
-        } else {
+    for (root, recursive) in watch_roots(cli, config) {
+        let mode = if recursive {
             RecursiveMode::Recursive
+        } else {
+            RecursiveMode::NonRecursive
         };
-        if let Err(e) = watcher.watch(&watch_path, mode) {
-            eprintln!("xray: cannot watch {root}: {e}");
+        if let Err(e) = watcher.watch(&root, mode) {
+            eprintln!("xray: cannot watch {}: {e}", root.display());
         } else {
             registered += 1;
         }
@@ -76,12 +66,19 @@ pub fn run_watch(cli: &Cli, config: &Config) -> Result<()> {
     if registered == 0 {
         anyhow::bail!("could not register any watch roots");
     }
+
+    // Start watching before the initial lint so saves during that run arrive
+    // as events instead of being lost between linting and registration.
+    let initial = runner::resolve_paths(cli, config, &cli.paths)?;
+    if initial.is_empty() {
+        eprintln!("  no files to lint");
+    } else {
+        lint_and_print_paths(&watch_cli, config, initial);
+    }
     eprintln!(
         "xray: watching {registered} root{}",
         if registered == 1 { "" } else { "s" }
     );
-
-    let ignore = IgnorePatterns::load(".");
 
     // ── Event loop ─────────────────────────────────────────────────────────
     // Debounce: collect events for up to 50 ms so that editors that write
@@ -96,8 +93,7 @@ pub fn run_watch(cli: &Cli, config: &Config) -> Result<()> {
             Ok(Ok(event)) => {
                 if is_modify_event(&event) {
                     for path in event.paths {
-                        if is_python_file(&path) && !ignore.is_ignored(path.to_str().unwrap_or(""))
-                        {
+                        if path.to_str().is_some_and(runner::is_lintable_path) {
                             pending.insert(path);
                             last_event = Instant::now();
                         }
@@ -111,10 +107,18 @@ pub fn run_watch(cli: &Cli, config: &Config) -> Result<()> {
 
         // Flush pending paths once the debounce window has passed
         if !pending.is_empty() && last_event.elapsed() >= debounce {
-            let paths: Vec<String> = pending
+            let changed: HashSet<PathBuf> = pending
                 .drain()
-                .filter_map(|p| p.to_str().map(String::from))
+                .filter_map(|path| std::fs::canonicalize(path).ok())
                 .collect();
+            let paths = match changed_selection(cli, config, &changed) {
+                Ok(paths) if !paths.is_empty() => paths,
+                Ok(_) => continue,
+                Err(e) => {
+                    eprintln!("xray: {e}");
+                    continue;
+                }
+            };
 
             eprintln!();
             eprintln!(
@@ -122,9 +126,7 @@ pub fn run_watch(cli: &Cli, config: &Config) -> Result<()> {
                 paths.len(),
                 if paths.len() == 1 { "" } else { "s" }
             );
-            eprintln!("{}", "─".repeat(72));
-            lint_and_print_paths(cli, &paths, config);
-            eprintln!("{}", "─".repeat(72));
+            lint_and_print_paths(&watch_cli, config, paths);
         }
     }
 
@@ -133,63 +135,89 @@ pub fn run_watch(cli: &Cli, config: &Config) -> Result<()> {
 
 // ── internal helpers ──────────────────────────────────────────────────────────
 
-fn watch_roots(cli: &Cli) -> Vec<String> {
-    if cli.paths.is_empty() {
-        vec![".".to_string()]
+fn watch_roots(cli: &Cli, config: &Config) -> BTreeMap<PathBuf, bool> {
+    let mut roots = BTreeMap::new();
+    let patterns = if cli.paths.is_empty() {
+        &config.paths.include
     } else {
-        cli.paths.clone()
-    }
-}
-
-fn collect_watch_paths(cli: &Cli, config: &Config) -> Result<Vec<String>> {
-    let raw_patterns: Vec<String> = if cli.paths.is_empty() {
-        config.paths.include.clone()
-    } else {
-        cli.paths.clone()
+        &cli.paths
     };
-
-    // Same expansion as a batch run: files, directories and globs all work.
-    let mut paths = runner::collect_paths_pub(&raw_patterns)?;
-
-    // Apply excludes and .xrayignore
-    let ignore = IgnorePatterns::load(".");
-    paths.retain(|p| {
-        !config.paths.exclude.iter().any(|ex| {
-            glob::Pattern::new(ex)
-                .map(|pat| pat.matches_path(Path::new(p)))
-                .unwrap_or(false)
-        }) && !ignore.is_ignored(p)
-    });
-
-    Ok(paths)
+    for pattern in patterns {
+        let path = Path::new(pattern);
+        let (prefix, recursive) = if path.is_dir() {
+            (path.to_path_buf(), true)
+        } else if path.is_file() || !has_glob(pattern) {
+            // Watch the parent so replacing a file on save keeps it watched.
+            (path.parent().unwrap_or(Path::new(".")).to_path_buf(), false)
+        } else {
+            // A glob can match files that do not exist yet. Watch from its
+            // literal directory prefix, or the closest existing ancestor.
+            let prefix = path
+                .components()
+                .take_while(|component| !has_glob(&component.as_os_str().to_string_lossy()))
+                .collect::<PathBuf>();
+            (prefix, true)
+        };
+        register_root(&mut roots, &prefix, recursive);
+    }
+    if cli.diff.is_some() || patterns.is_empty() {
+        register_root(&mut roots, Path::new("."), true);
+    }
+    roots
 }
 
-/// Re-lint `paths` through the normal runner pipeline so that `--min-severity`,
-/// `--disable`, `[severity_overrides]` and `--format` behave exactly as they do
-/// in a batch run.
-fn lint_and_print_paths(cli: &Cli, paths: &[String], config: &Config) {
-    if paths.is_empty() {
-        eprintln!("  no files to lint");
-        return;
+fn register_root(roots: &mut BTreeMap<PathBuf, bool>, prefix: &Path, mut recursive: bool) {
+    for candidate in prefix.ancestors() {
+        let candidate = if candidate.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            candidate
+        };
+        if candidate.is_dir() {
+            // FSEvents needs an absolute path to reliably deliver events.
+            if let Ok(root) = std::fs::canonicalize(candidate) {
+                *roots.entry(root).or_default() |= recursive;
+            }
+            return;
+        }
+        recursive = true;
     }
-    // Feed the resolved paths back in as positional arguments; everything else
-    // (formatting, filtering, notebook handling) is the runner's job.
-    let mut sub = cli.clone();
-    sub.paths = paths.to_vec();
-    sub.watch = false;
-    sub.diff = None;
-    sub.stats = false;
-    if let Err(e) = runner::run(&sub, config) {
+}
+
+fn has_glob(path: &str) -> bool {
+    path.contains(['*', '?', '['])
+}
+
+fn changed_selection(
+    cli: &Cli,
+    config: &Config,
+    changed: &HashSet<PathBuf>,
+) -> Result<Vec<String>> {
+    if changed.is_empty() {
+        return Ok(Vec::new());
+    }
+    // A selected literal may be briefly absent during an editor save. Its
+    // parent remains watched, so include it again when it reappears.
+    let explicit: Vec<String> = cli
+        .paths
+        .iter()
+        .filter(|path| has_glob(path) || Path::new(path).exists())
+        .cloned()
+        .collect();
+    if cli.diff.is_none() && !cli.paths.is_empty() && explicit.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut selected = runner::resolve_paths(cli, config, &explicit)?;
+    selected.retain(|path| std::fs::canonicalize(path).is_ok_and(|path| changed.contains(&path)));
+    Ok(selected)
+}
+
+fn lint_and_print_paths(cli: &Cli, config: &Config, paths: Vec<String>) {
+    eprintln!("{}", "─".repeat(72));
+    if let Err(e) = runner::run_paths(cli, config, paths) {
         eprintln!("xray: {e}");
     }
-}
-
-/// Watch every file type xray can lint, notebooks included — batch mode
-/// already handles `.ipynb`, so watch mode should too.
-fn is_python_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| runner::LINTABLE_EXTENSIONS.contains(&e))
+    eprintln!("{}", "─".repeat(72));
 }
 
 fn is_modify_event(event: &Event) -> bool {

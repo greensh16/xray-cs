@@ -336,8 +336,10 @@ ds = ds.chunk({\"time\": 24})  # matches the on-disk chunk layout",
 },
 ```
 
-`fix_eligible` marks rules with a safe mechanical rewrite, for the planned
-`xray fix` subcommand.
+`fix_eligible` marks rules that can attach a machine-applicable edit. Built-in
+rules are currently advisory. Before enabling an edit, test that it preserves
+observable behavior with the supported library versions and execution modes.
+Parsing the rewritten code is one check. Runtime behavior needs its own test.
 
 ---
 

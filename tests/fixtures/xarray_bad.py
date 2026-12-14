@@ -1,5 +1,4 @@
 import xarray as xr
-import numpy as np
 
 # XR001: open_dataset without chunks
 ds = xr.open_dataset("era5.nc")
@@ -39,12 +38,6 @@ ds_slow = xr.open_mfdataset("era5_*.nc", chunks={"time": 10})
 
 # This is fine — parallel=True
 ds_fast = xr.open_mfdataset("era5_*.nc", chunks={"time": 10}, parallel=True)
-
-# XR009: apply_ufunc with dask="allowed" — silently falls back to serial
-result_ufunc = xr.apply_ufunc(np.exp, ds["u10"], dask="allowed")
-
-# This is fine — dask="parallelized"
-result_ufunc_ok = xr.apply_ufunc(np.exp, ds["u10"], dask="parallelized", output_dtypes=[float])
 
 # XR010: xr.merge inside a for loop — O(n²) alignment cost
 merged = xr.Dataset()

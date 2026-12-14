@@ -1,11 +1,13 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ariadne::{Color, Label, Report, ReportKind, Source};
 use glob::MatchOptions;
 use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write;
+use std::path::Path;
 
 use crate::{
     cache::Cache,
@@ -34,13 +36,16 @@ pub fn run(cli: &Cli, config: &Config) -> Result<RunResults> {
         return Ok(RunResults::default());
     }
 
-    // ── Config validation ─────────────────────────────────────────────────────
+    let paths = resolve_paths(cli, config, &cli.paths)?;
+    run_paths(cli, config, paths)
+}
+
+/// Run against paths already selected by `resolve_paths`.
+pub(crate) fn run_paths(cli: &Cli, config: &Config, paths: Vec<String>) -> Result<RunResults> {
     let all_ids: Vec<&str> = rules::all_meta().iter().map(|m| m.id).collect();
     for msg in config.validate(&all_ids) {
         eprintln!("xray: config warning: {msg}");
     }
-
-    let paths = resolve_paths(cli, config, &cli.paths)?;
 
     // Parsed once for the whole run, not once per file: the submission script
     // is the same for every Python file it launches.
@@ -72,16 +77,25 @@ pub fn run(cli: &Cli, config: &Config) -> Result<RunResults> {
     // Each worker reports whether its file imported a GPU library alongside its
     // diagnostics: JOB004 is a question about the whole run, not about any one
     // file, so it cannot be answered inside the per-file pass.
+    let cwd = std::env::current_dir()?;
     let linted: Vec<LintOutcome> = paths
         .par_iter()
-        .filter_map(|path| {
+        .map(|path| {
+            let config_path = project_relative_path(path, &cwd);
             if path.ends_with(".ipynb") {
-                lint_notebook(path, config, cli, job_script.as_ref())
+                lint_notebook(path, &config_path, config, cli, job_script.as_ref())
             } else {
-                lint_python(path, config, cli, job_script.as_ref(), cache.as_ref())
+                lint_python(
+                    path,
+                    &config_path,
+                    config,
+                    cli,
+                    job_script.as_ref(),
+                    cache.as_ref(),
+                )
             }
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     let any_gpu_import = linted.iter().any(|o| o.imports_gpu);
 
@@ -150,11 +164,17 @@ pub fn resolve_paths(cli: &Cli, config: &Config, explicit: &[String]) -> Result<
     } else if explicit.is_empty() {
         collect_paths(&config.paths.include)?
     } else {
+        for path in explicit {
+            if !path.contains(['*', '?', '[']) && !Path::new(path).exists() {
+                anyhow::bail!("input path does not exist: {path}");
+            }
+        }
         collect_paths(explicit)?
     };
 
     // Exclude globs are not applied to `--diff` lists, which are already a
     // precise set of changed files.
+    let cwd = std::env::current_dir()?;
     if cli.diff.is_none() && !config.paths.exclude.is_empty() {
         let exclude_pats: Vec<glob::Pattern> = config
             .paths
@@ -163,16 +183,35 @@ pub fn resolve_paths(cli: &Cli, config: &Config, explicit: &[String]) -> Result<
             .filter_map(|p| glob::Pattern::new(p).ok())
             .collect();
         paths.retain(|p| {
-            let path = std::path::Path::new(p);
-            !exclude_pats
-                .iter()
-                .any(|pat| pat.matches_path_with(path, GLOB_OPTS))
+            let relative = project_relative_path(p, &cwd);
+            !exclude_pats.iter().any(|pat| {
+                pat.matches_path_with(Path::new(p), GLOB_OPTS)
+                    || pat.matches_path_with(Path::new(relative.as_ref()), GLOB_OPTS)
+            })
         });
     }
 
     let ignore = IgnorePatterns::load(".");
-    paths.retain(|p| !ignore.is_ignored(p));
+    paths.retain(|p| !ignore.is_ignored(p) && !ignore.is_ignored(&project_relative_path(p, &cwd)));
     Ok(paths)
+}
+
+pub(crate) fn project_relative_path<'a>(path: &'a str, root: &Path) -> Cow<'a, str> {
+    let input = Path::new(path);
+    if let Ok(relative) = input.strip_prefix(root)
+        && let Some(relative) = relative.to_str()
+    {
+        return Cow::Borrowed(relative);
+    }
+    if input.is_absolute()
+        && let Ok(canonical) = input.canonicalize()
+        && let Ok(relative) = canonical.strip_prefix(root)
+        && let Some(relative) = relative.to_str()
+    {
+        // Handles equivalent absolute spellings such as /var and /private/var.
+        return Cow::Owned(relative.to_owned());
+    }
+    Cow::Borrowed(path.trim_start_matches("./"))
 }
 
 // ── per-file lint helpers ─────────────────────────────────────────────────────
@@ -196,15 +235,16 @@ struct LintOutcome {
 /// re-applied on top.
 fn lint_python(
     path: &str,
+    config_path: &str,
     config: &Config,
     cli: &Cli,
     job: Option<&JobScript>,
     cache: Option<&Cache>,
-) -> Option<LintOutcome> {
+) -> Result<LintOutcome> {
     if let Some(hit) = cache.and_then(|c| c.get(path)) {
         let mut diags = hit.diagnostics;
         apply_filters(&mut diags, config, cli);
-        return Some(LintOutcome {
+        return Ok(LintOutcome {
             results: FileResults {
                 path: path.to_string(),
                 diagnostics: diags,
@@ -219,52 +259,44 @@ fn lint_python(
         });
     }
 
-    match parser::parse_file(path) {
-        Ok(parsed) => {
-            let mut diags = rules::run_all_with_job(&parsed, path, config, job);
-            // The cache stores the *unfiltered* rule output, so it needs a copy
-            // taken before `apply_filters`. Only pay for it when there is a
-            // cache to store it in — with `--no-cache` this clone was pure
-            // waste, and on a large corpus it was tens of megabytes of it.
-            let cacheable = cache.is_some().then(|| diags.clone());
-            apply_filters(&mut diags, config, cli);
-            Some(LintOutcome {
-                results: FileResults {
-                    path: path.to_string(),
-                    diagnostics: diags,
-                },
-                imports_gpu: parsed.imports.gpu,
-                cacheable,
-                from_cache: false,
-            })
-        }
-        Err(e) => {
-            eprintln!("xray: could not parse {path}: {e}");
-            None
+    let bytes = std::fs::read(path).with_context(|| format!("cannot read {path}"))?;
+    let source = String::from_utf8_lossy(&bytes);
+    let lossy = matches!(&source, std::borrow::Cow::Owned(_));
+    let parsed = parser::parse_source(source.into_owned())
+        .with_context(|| format!("cannot parse {path}"))?;
+    let mut diags = rules::run_all_with_context(&parsed, path, config, job, config_path);
+    if lossy {
+        for diag in &mut diags {
+            diag.fix = None;
         }
     }
+    // Cache raw rule output so per-invocation filters can be reapplied.
+    let cacheable = cache.is_some().then(|| diags.clone());
+    apply_filters(&mut diags, config, cli);
+    Ok(LintOutcome {
+        results: FileResults {
+            path: path.to_string(),
+            diagnostics: diags,
+        },
+        imports_gpu: parsed.imports.gpu,
+        cacheable,
+        from_cache: false,
+    })
 }
 
 /// Lint all code cells in a `.ipynb` notebook file.
 ///
 /// All cell diagnostics are collected into a single [`FileResults`] entry so
-/// that the notebook counts as one linted "file" in the summary.  Each
-/// diagnostic's `file` field encodes the cell location (e.g.
-/// `notebook.ipynb:cell[3]`) and its `source_override` holds the cell source
-/// text for use by the ariadne renderer.
+/// that the notebook counts as one linted file. Each diagnostic carries a
+/// cell index and cell source alongside the notebook path.
 fn lint_notebook(
     path: &str,
+    config_path: &str,
     config: &Config,
     cli: &Cli,
     job: Option<&JobScript>,
-) -> Option<LintOutcome> {
-    let cells = match notebook::parse_notebook(path) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("xray: could not parse notebook {path}: {e}");
-            return None;
-        }
-    };
+) -> Result<LintOutcome> {
+    let cells = notebook::parse_notebook(path)?;
 
     let mut all_diags: Vec<Diagnostic> = Vec::new();
     let mut imports_gpu = false;
@@ -272,14 +304,11 @@ fn lint_notebook(
     for cell in cells {
         let cell_source = cell.source.clone();
         imports_gpu |= cell.parsed.imports.gpu;
-        let mut diags = rules::run_all_with_job(&cell.parsed, &cell.label, config, job);
+        let mut diags = rules::run_all_with_context(&cell.parsed, path, config, job, config_path);
 
-        // Attach the cell source so `render_text` can display correct context,
-        // and restore the real notebook path — a `nb.ipynb:cell[3]` label is
-        // not a resolvable location for SARIF or GitLab consumers.
+        // Attach cell context for the renderer while keeping the real path.
         for d in &mut diags {
             d.source_override = Some(cell_source.clone());
-            d.file = path.to_string();
             d.cell = Some(cell.index);
         }
 
@@ -287,7 +316,7 @@ fn lint_notebook(
         all_diags.extend(diags);
     }
 
-    Some(LintOutcome {
+    Ok(LintOutcome {
         results: FileResults {
             path: path.to_string(),
             diagnostics: all_diags,
@@ -524,25 +553,46 @@ pub fn build_sarif_json(results: &RunResults) -> Result<String> {
         .iter()
         .map(|m| {
             let level = severity_to_sarif_level(m.severity);
-            let rule = json!({
+            let mut rule = json!({
                 "id": m.id,
                 "name": m.name,
                 "shortDescription": { "text": m.description },
                 "defaultConfiguration": { "level": level },
             });
-            // helpUri only when the rule has a URL — we don't have one statically
-            // here, so we leave it out for now (added per-result instead)
+            if let Some(url) = crate::explain::entry_for(m.id).and_then(|entry| entry.url) {
+                rule["helpUri"] = json!(url);
+            }
             rule
         })
         .collect();
 
     // ── results ───────────────────────────────────────────────────────────────
-    let results_arr: Vec<Value> = results.all_diagnostics().map(build_sarif_result).collect();
+    let mut results_arr = Vec::with_capacity(results.total());
+    for file in &results.files {
+        let source = if file.diagnostics.iter().any(|d| d.cell.is_none()) {
+            std::fs::read_to_string(&file.path).ok()
+        } else {
+            None
+        };
+        let lines: Vec<&str> = source.as_deref().unwrap_or_default().lines().collect();
+        results_arr.extend(
+            file.diagnostics
+                .iter()
+                .map(|d| build_sarif_result(d, &lines)),
+        );
+    }
+
+    let mut source_root = json!({ "description": { "text": "Directory xray was run from" } });
+    if let Ok(cwd) = std::env::current_dir() {
+        let (uri, _) = sarif_file_uri(&cwd.to_string_lossy());
+        source_root["uri"] = json!(format!("{}/", uri.trim_end_matches('/')));
+    }
 
     let sarif = json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
         "runs": [{
+            "columnKind": "unicodeCodePoints",
             "tool": {
                 "driver": {
                     "name": "xray",
@@ -553,7 +603,7 @@ pub fn build_sarif_json(results: &RunResults) -> Result<String> {
             },
             "results": results_arr,
             "originalUriBaseIds": {
-                "SRCROOT": { "description": { "text": "Directory xray was run from" } }
+                "SRCROOT": source_root
             },
         }]
     });
@@ -561,34 +611,100 @@ pub fn build_sarif_json(results: &RunResults) -> Result<String> {
     Ok(serde_json::to_string_pretty(&sarif)?)
 }
 
-fn build_sarif_result(d: &Diagnostic) -> Value {
+fn sarif_file_uri(path: &str) -> (String, bool) {
+    use std::fmt::Write as _;
+
+    let absolute = std::path::Path::new(path).is_absolute();
+    #[cfg(windows)]
+    let normalized = path.replace('\\', "/");
+    #[cfg(windows)]
+    let normalized = if let Some(unc) = normalized.strip_prefix("//?/UNC/") {
+        format!("//{unc}")
+    } else {
+        normalized
+            .strip_prefix("//?/")
+            .unwrap_or(&normalized)
+            .to_string()
+    };
+    #[cfg(windows)]
+    let path = normalized.as_str();
+
+    let mut uri = if absolute {
+        if cfg!(windows) && path.starts_with("//") {
+            "file:".to_string()
+        } else if path.starts_with('/') {
+            "file://".to_string()
+        } else {
+            "file:///".to_string()
+        }
+    } else {
+        String::new()
+    };
+    for (index, byte) in path.bytes().enumerate() {
+        let drive_colon = absolute && !path.starts_with('/') && index == 1 && byte == b':';
+        if drive_colon || byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            // The destination is a String, whose formatting cannot fail.
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    (uri, absolute)
+}
+
+fn build_sarif_result(d: &Diagnostic, lines: &[&str]) -> Value {
     let level = severity_to_sarif_level(d.severity);
+    let (uri, absolute) = sarif_file_uri(&d.file);
+    let mut artifact = json!({ "uri": uri });
+    if !absolute {
+        artifact["uriBaseId"] = json!("SRCROOT");
+    }
+    let mut location = json!({ "artifactLocation": artifact });
+    let mut message = d.message.clone();
+    let mut properties = serde_json::Map::new();
+
+    if let Some(cell) = d.cell {
+        // The physical artifact is notebook JSON. Cell-relative positions are
+        // meaningful to notebook-aware consumers, but are not physical regions.
+        message = format!("Cell {cell}, line {}: {message}", d.line);
+        properties.insert("notebookCell".into(), json!(cell));
+        properties.insert("notebookLine".into(), json!(d.line));
+        properties.insert("notebookColumn".into(), json!(d.column));
+    } else {
+        // Tree-sitter uses UTF-8 byte columns, while SARIF fixes already use
+        // Unicode code points. Measure both SARIF regions in the same units.
+        // If rendering could not read the source, a line-only location is
+        // still meaningful and avoids labeling a byte offset as a column.
+        let mut region = json!({ "startLine": d.line });
+        if let Some(before) = lines
+            .get(d.line.saturating_sub(1))
+            .and_then(|line| line.get(..d.column.saturating_sub(1)))
+        {
+            region["startColumn"] = json!(before.chars().count() + 1);
+        }
+        location["region"] = region;
+    }
+
     let mut result = json!({
         "ruleId": d.rule_id,
         "level": level,
-        "message": { "text": d.message },
-        "locations": [{
-            "physicalLocation": {
-                "artifactLocation": {
-                    "uri": d.file,
-                    "uriBaseId": "SRCROOT",
-                },
-                "region": {
-                    "startLine": d.line,
-                    "startColumn": d.column,
-                }
-            }
-        }],
+        "message": { "text": message },
+        "locations": [{ "physicalLocation": location }],
     });
 
-    // A mechanical fix becomes a real SARIF `artifactChange`, which
-    // SARIF-aware tooling can apply. Previously every fix carried an empty
-    // `artifactChanges` array, which is well-formed but actionable by nothing.
-    if let Some(ref fix) = d.fix {
+    if let Some(ref suggestion) = d.suggestion {
+        properties.insert("suggestion".into(), json!(suggestion));
+    }
+
+    // Only edits with positions in the actual artifact can be applied by a
+    // consumer. Advisory fixes belong in the result's property bag.
+    if let Some(ref fix) = d.fix
+        && d.cell.is_none()
+    {
         result["fixes"] = json!([{
             "description": { "text": fix.description },
             "artifactChanges": [{
-                "artifactLocation": { "uri": d.file, "uriBaseId": "SRCROOT" },
+                "artifactLocation": artifact,
                 "replacements": [{
                     "deletedRegion": {
                         "startLine": fix.start_line,
@@ -601,18 +717,11 @@ fn build_sarif_result(d: &Diagnostic) -> Value {
             }],
         }]);
     } else if let Some(ref hint) = d.fix_hint {
-        // Advisory only: no verified rewrite, so no artifactChanges to offer.
-        result["fixes"] = json!([{ "description": { "text": hint } }]);
+        properties.insert("fixHint".into(), json!(hint));
     }
 
-    // Attach docs URL as a related location / help URI
-    if let Some(url) = &d.url {
-        result["helpUri"] = json!(url);
-    }
-
-    // Notebook cell index, for consumers that can use it.
-    if let Some(cell) = d.cell {
-        result["properties"] = json!({ "notebookCell": cell });
+    if !properties.is_empty() {
+        result["properties"] = Value::Object(properties);
     }
 
     result
@@ -801,8 +910,10 @@ fn print_stats(results: &RunResults) {
         eprintln!("  {}  {}", "─".repeat(52), "─".repeat(6));
         for fr in &files_with_issues {
             let trimmed = fr.path.trim_start_matches("./");
-            let display = if trimmed.len() > 52 {
-                format!("…{}", &trimmed[trimmed.len() - 51..])
+            let display = if let Some((start, _)) = trimmed.char_indices().rev().nth(50)
+                && trimmed[..start].chars().nth(1).is_some()
+            {
+                format!("…{}", &trimmed[start..])
             } else {
                 trimmed.to_string()
             };
@@ -913,7 +1024,7 @@ fn line_col_to_offset(source: &str, line: usize, col: usize) -> usize {
     for (i, l) in source.lines().enumerate() {
         if i + 1 == line {
             // col is a byte-based column from tree-sitter; convert to char count
-            let byte_col = col.saturating_sub(1).min(l.len());
+            let byte_col = l.floor_char_boundary(col.saturating_sub(1).min(l.len()));
             let char_col = l[..byte_col].chars().count();
             return char_offset + char_col;
         }
@@ -955,6 +1066,7 @@ pub fn run_fix(
     }
 
     let paths = resolve_paths(cli, config, explicit)?;
+    let cwd = std::env::current_dir()?;
     let mut summary = FixSummary::default();
 
     for path in &paths {
@@ -964,17 +1076,12 @@ pub fn run_fix(
         }
 
         // Read raw so the original line endings can be restored on write.
-        let Ok(raw) = std::fs::read(path) else {
-            eprintln!("xray: cannot read {path}");
-            continue;
-        };
-        let raw = String::from_utf8_lossy(&raw).into_owned();
-
-        let Ok(parsed) = parser::parse_source(raw.clone()) else {
-            eprintln!("xray: could not parse {path} — skipping");
-            continue;
-        };
-        let mut diags = rules::run_all(&parsed, path, config);
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read {path} as UTF-8 for auto-fix"))?;
+        let parsed =
+            parser::parse_source(raw.clone()).with_context(|| format!("cannot parse {path}"))?;
+        let relative = project_relative_path(path, &cwd);
+        let mut diags = rules::run_all_with_context(&parsed, path, config, None, &relative);
         // Same filters as linting, so `xray fix` changes exactly what `xray`
         // reports — a rule you disabled is not quietly rewritten anyway.
         apply_filters(&mut diags, config, cli);
@@ -990,15 +1097,12 @@ pub fn run_fix(
             continue;
         }
 
-        summary.files_changed += 1;
-        print!("{}", fix::render_diff(path, &outcome));
-
         if !dry_run {
             let to_write = fix::restore_line_endings(&raw, &outcome.fixed);
-            if let Err(e) = std::fs::write(path, to_write) {
-                eprintln!("xray: cannot write {path}: {e}");
-            }
+            std::fs::write(path, to_write).with_context(|| format!("cannot write {path}"))?;
         }
+        summary.files_changed += 1;
+        print!("{}", fix::render_diff(path, &outcome));
     }
 
     let verb = if dry_run { "would apply" } else { "applied" };

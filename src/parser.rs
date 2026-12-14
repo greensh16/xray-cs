@@ -51,6 +51,8 @@ pub struct ImportContext {
     /// Name bound by `from <module> import <name>` → that module.
     /// `from xarray import concat` → `"concat" → "xarray"`.
     pub from_imports: HashMap<String, String>,
+    /// Local binding → original symbol for renamed `from` imports.
+    from_import_aliases: HashMap<String, String>,
     dask_setup_workload: DaskSetupWorkload,
 }
 
@@ -95,10 +97,7 @@ impl ImportContext {
 
     /// The name this file binds `module` to — `"numpy"` → `"np"`.
     ///
-    /// Needed by auto-fixes that must emit a reference valid *in this file*:
-    /// rewriting `math.sqrt` to `np.sqrt` is only correct if `np` is what this
-    /// file actually calls numpy. Returns `None` when the module is not
-    /// imported, which is precisely when the fix must not be offered.
+    /// Returns `None` when the file has no direct import of the module.
     ///
     /// Deterministic: a module bound more than once (`import numpy` plus
     /// `import numpy as np`) yields the lexicographically smallest binding
@@ -140,6 +139,7 @@ impl ImportContext {
             gpu,
             aliases,
             from_imports,
+            from_import_aliases,
             dask_setup_workload,
         } = other;
 
@@ -161,9 +161,15 @@ impl ImportContext {
                 .or_insert_with(|| module.clone());
         }
         for (name, module) in from_imports {
-            self.from_imports
-                .entry(name.clone())
-                .or_insert_with(|| module.clone());
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                self.from_imports.entry(name.clone())
+            {
+                entry.insert(module.clone());
+                if let Some(symbol) = from_import_aliases.get(name) {
+                    self.from_import_aliases
+                        .insert(name.clone(), symbol.clone());
+                }
+            }
         }
     }
 
@@ -231,18 +237,21 @@ impl ImportContext {
                             match imported.kind() {
                                 "dotted_name" => {
                                     if let Some(n) = imported.child(0) {
-                                        ctx.from_imports.insert(
-                                            node_text(&n, source).to_string(),
-                                            module.to_string(),
-                                        );
+                                        let name = node_text(&n, source);
+                                        ctx.from_imports
+                                            .insert(name.to_string(), module.to_string());
+                                        ctx.from_import_aliases.remove(name);
                                     }
                                 }
                                 "aliased_import" => {
-                                    if let Some(a) = imported.child_by_field_name("alias") {
-                                        ctx.from_imports.insert(
-                                            node_text(&a, source).to_string(),
-                                            module.to_string(),
-                                        );
+                                    if let (Some(alias), Some(symbol)) = (
+                                        imported.child_by_field_name("alias"),
+                                        imported.child_by_field_name("name"),
+                                    ) {
+                                        let name = node_text(&alias, source).to_string();
+                                        ctx.from_imports.insert(name.clone(), module.to_string());
+                                        ctx.from_import_aliases
+                                            .insert(name, node_text(&symbol, source).to_string());
                                     }
                                 }
                                 _ => {}
@@ -272,8 +281,23 @@ impl ImportContext {
             if node.kind() != "call" || call_module(node, source, self) != Some("dask_setup") {
                 continue;
             }
-            let Some(name) = call_terminal_name(node, source) else {
+            let Some(function) = node.child_by_field_name("function") else {
                 continue;
+            };
+            let name = match function.kind() {
+                "identifier" => {
+                    let binding = node_text(&function, source);
+                    self.from_import_aliases
+                        .get(binding)
+                        .map_or(binding, String::as_str)
+                }
+                "attribute" => {
+                    let Some(attr) = function.child_by_field_name("attribute") else {
+                        continue;
+                    };
+                    node_text(&attr, source)
+                }
+                _ => continue,
             };
 
             let workload_node =
@@ -350,16 +374,6 @@ impl ImportContext {
             ctx.gpu = true;
         }
     }
-}
-
-fn call_terminal_name<'a>(call: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
-    let function = call.child_by_field_name("function")?;
-    let name = match function.kind() {
-        "identifier" => function,
-        "attribute" => function.child_by_field_name("attribute")?,
-        _ => return None,
-    };
-    Some(node_text(&name, source))
 }
 
 fn first_positional_arg(call: Node<'_>) -> Option<Node<'_>> {
@@ -662,28 +676,35 @@ pub fn call_is_from(
 
 /// Where a new keyword argument can be inserted into `call_node`.
 ///
-/// Returns the byte offset just before the closing `)` and the separator to
-/// prefix, so the caller emits well-spaced code in all three shapes:
+/// Returns an insertion offset and the separator to prefix in all three shapes:
 /// `f()` → none, `f(a)` → `", "`, `f(a,)` → `" "`.
-pub fn kwarg_insertion_point(call_node: Node<'_>, source: &[u8]) -> Option<(usize, &'static str)> {
+/// For multiline calls, keep a trailing comment and closing delimiter in place.
+pub fn kwarg_insertion_point(call_node: Node<'_>, _source: &[u8]) -> Option<(usize, &'static str)> {
     let args = call_node.child_by_field_name("arguments")?;
-    if args.kind() != "argument_list" {
+    if args.kind() != "argument_list" || args.has_error() {
         return None;
     }
-    let text = node_text(&args, source);
-    if !text.ends_with(')') {
+    let close = args.child(args.child_count().checked_sub(1)? as u32)?;
+    if close.kind() != ")" {
         return None;
     }
-    let at = args.end_byte() - 1;
-    let inner = text[1..text.len() - 1].trim_end();
-    let sep = if inner.is_empty() {
-        ""
-    } else if inner.ends_with(',') {
-        " "
-    } else {
-        ", "
-    };
-    Some((at, sep))
+    let mut cursor = args.walk();
+    let last = args
+        .children(&mut cursor)
+        .filter(|node| !matches!(node.kind(), "(" | ")" | "comment"))
+        .last();
+    match last {
+        Some(last) => {
+            let at = if last.end_position().row == close.start_position().row {
+                close.start_byte()
+            } else {
+                last.end_byte()
+            };
+            let sep = if last.kind() == "," { " " } else { ", " };
+            Some((at, sep))
+        }
+        None => Some((close.start_byte(), "")),
+    }
 }
 
 /// Does the call forward `**kwargs`?
@@ -773,6 +794,26 @@ mod tests {
         assert!(s.is_suppressed("XR001", 2));
         assert!(!s.is_suppressed("XR001", 1));
         assert!(!s.is_suppressed("XR002", 2));
+    }
+
+    #[test]
+    fn keyword_insertion_points_preserve_trailing_comments() {
+        for (source, expected) in [
+            ("f()", "f(flag=True)"),
+            ("f(a)", "f(a, flag=True)"),
+            ("f(a,)", "f(a, flag=True)"),
+            ("f(\n    a,  # path\n)", "f(\n    a, flag=True  # path\n)"),
+            ("f(\n    a  # path\n)", "f(\n    a, flag=True  # path\n)"),
+        ] {
+            let parsed = parse_source(source.to_owned()).unwrap();
+            let statement = parsed.tree.root_node().named_child(0).unwrap();
+            let call = statement.named_child(0).unwrap();
+            let (offset, separator) = kwarg_insertion_point(call, source.as_bytes()).unwrap();
+            let mut fixed = source.to_owned();
+            fixed.insert_str(offset, &format!("{separator}flag=True"));
+            assert_eq!(fixed, expected);
+            assert!(!parse_source(fixed).unwrap().tree.root_node().has_error());
+        }
     }
 
     #[test]
@@ -908,6 +949,7 @@ mod tests {
     fn dask_setup_gpu_workload_counts_as_gpu_intent() {
         for source in [
             "from dask_setup import setup_dask_client\nsetup_dask_client(workload_type='gpu')\n",
+            "from dask_setup import setup_dask_client as setup\nsetup('gpu')\n",
             "import dask_setup as ds\nds.DaskSetupConfig(workload_type=\"gpu\")\n",
         ] {
             let parsed = parse_source(source.to_string()).unwrap();

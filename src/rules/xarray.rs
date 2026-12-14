@@ -6,12 +6,10 @@ use crate::{
     bindings::Origin,
     config::Config,
     diagnostic::{Diagnostic, RuleMeta, Severity},
-    fix::Fix,
     parser,
     parser::{
         ParsedFile, call_is_from, call_module, has_keyword_arg, is_inside_loop,
-        keyword_arg_present_or_unknown, keyword_arg_value, keyword_arg_value_node, node_text,
-        position,
+        keyword_arg_present_or_unknown, keyword_arg_value_node, node_text, position,
     },
 };
 
@@ -69,7 +67,7 @@ impl RuleSet for XarrayRules {
                 id: "XR001",
                 name: "open-dataset-without-chunks",
                 severity: Severity::Warning,
-                description: "open_dataset/open_mfdataset called without chunks= — data loads eagerly into memory",
+                description: "open_dataset uses lazy indexing without Dask chunks — consider chunking for large reads",
             },
             RuleMeta {
                 id: "XR002",
@@ -111,13 +109,13 @@ impl RuleSet for XarrayRules {
                 id: "XR008",
                 name: "open-mfdataset-without-parallel",
                 severity: Severity::Warning,
-                description: "open_mfdataset called without parallel=True — files are opened serially",
+                description: "open_mfdataset uses serial open and preprocessing by default — benchmark parallel=True for large collections",
             },
             RuleMeta {
                 id: "XR009",
                 name: "apply-ufunc-dask-allowed",
                 severity: Severity::Warning,
-                description: "apply_ufunc with dask='allowed' silently falls back to serial execution; use dask='parallelized'",
+                description: "Retired: dask='allowed' is valid for functions that support Dask arrays",
             },
             RuleMeta {
                 id: "XR010",
@@ -164,45 +162,24 @@ impl RuleSet for XarrayRules {
                         .capture_index_for_name("xr_open_call")
                         .and_then(|i| m.nodes_for_capture_index(i).next())
                     {
-                        if keyword_arg_present_or_unknown(call_node, source, "chunks") {
+                        if !call_is_from(call_node, source, &file.imports, "xarray")
+                            || keyword_arg_present_or_unknown(call_node, source, "chunks")
+                        {
                             continue;
                         }
                         let (line, col) = position(&call_node);
-                        let fn_text = query
-                            .capture_index_for_name("fn_bare")
-                            .and_then(|i| m.nodes_for_capture_index(i).next())
-                            .or_else(|| {
-                                query
-                                    .capture_index_for_name("fn_attr")
-                                    .and_then(|i| m.nodes_for_capture_index(i).next())
-                            })
-                            .map(|n| node_text(&n, source))
-                            .unwrap_or("open_dataset");
-
-                        let mut diag =
+                        diags.push(
                             Diagnostic::new(
                                 "XR001",
                                 Severity::Warning,
                                 path,
                                 line,
                                 col,
-                                format!("`{fn_text}()` called without `chunks=` — data will load eagerly into RAM"),
+                                "`open_dataset()` uses lazy indexing without Dask chunks — accessing large variables can load them into memory",
                             )
-                            .with_suggestion("Add `chunks='auto'` or a dict matching your storage chunk layout")
-                            .with_fix_hint(format!("{fn_text}(path, chunks=\"auto\")"))
-                            .with_url("https://docs.xarray.dev/en/stable/user-guide/dask.html");
-
-                        // Auto-fix: insert the keyword rather than rewriting the
-                        // call, so any existing arguments and formatting survive.
-                        if let Some((at, sep)) = parser::kwarg_insertion_point(call_node, source) {
-                            diag = diag.with_fix(Fix::insert(
-                                &file.source,
-                                at,
-                                format!("{sep}chunks=\"auto\""),
-                                "add chunks=\"auto\"",
-                            ));
-                        }
-                        diags.push(diag);
+                            .with_suggestion("For large out-of-core reads, consider `chunks='auto'` or a chunk layout suited to storage and access. Keep `chunks=None` for small datasets, workflows that slice before reading, or code that needs NumPy arrays or runs without Dask.")
+                            .with_url("https://docs.xarray.dev/en/stable/generated/xarray.open_dataset.html"),
+                        );
                     }
                 }
 
@@ -411,124 +388,46 @@ impl RuleSet for XarrayRules {
                     }
                 }
 
-                // XR008 — open_mfdataset without parallel=True
+                // XR008 — open_mfdataset uses the default serial open
                 7 if !config.is_disabled("XR008") => {
                     if let Some(call_node) = query
                         .capture_index_for_name("xr_mfdataset_call")
                         .and_then(|i| m.nodes_for_capture_index(i).next())
                     {
-                        // Only fires for open_mfdataset, not open_dataset
-                        let fn_name = query
-                            .capture_index_for_name("xr_mfdataset_attr")
-                            .and_then(|i| m.nodes_for_capture_index(i).next())
-                            .or_else(|| {
-                                query
-                                    .capture_index_for_name("xr_mfdataset_bare")
-                                    .and_then(|i| m.nodes_for_capture_index(i).next())
-                            })
-                            .map(|n| node_text(&n, source))
-                            .unwrap_or("");
-                        if fn_name != "open_mfdataset" {
+                        if !call_is_from(call_node, source, &file.imports, "xarray")
+                            || keyword_arg_present_or_unknown(call_node, source, "parallel")
+                            || mfdataset_may_pass_parallel_positionally(call_node)
+                        {
                             continue;
                         }
                         // dask_setup documents the opposite topology for
                         // NetCDF/HDF5: its `io` mode is one threaded worker,
                         // and concurrent metadata reads contend on the
                         // backend's process-wide lock. DK011 explains the
-                        // mismatch; do not also offer a harmful auto-fix.
+                        // mismatch, so avoid conflicting advice.
                         if file.imports.dask_setup_uses_io()
                             && is_netcdf_xarray_open(call_node, source, &file.imports)
                         {
                             continue;
                         }
-                        // Check that parallel= is absent or not True
-                        let parallel_val = keyword_arg_value(call_node, source, "parallel");
-                        let already_parallel = parallel_val.map(|v| v == "True").unwrap_or(false);
-                        if already_parallel || parser::has_dictionary_splat(call_node) {
-                            continue;
-                        }
                         let (line, col) = position(&call_node);
-                        let mut diag = Diagnostic::new(
+                        diags.push(
+                            Diagnostic::new(
                                 "XR008",
                                 Severity::Warning,
                                 path,
                                 line,
                                 col,
-                                "`open_mfdataset()` called without `parallel=True` — files are opened serially, which can be 10-100× slower on large ensembles",
+                                "`open_mfdataset()` opens files and runs preprocessing serially by default",
                             )
-                            .with_suggestion("Add `parallel=True` to open files concurrently using `dask.delayed`")
-                            .with_fix_hint("open_mfdataset(paths, parallel=True, chunks=\"auto\")")
-                            .with_url("https://docs.xarray.dev/en/stable/generated/xarray.open_mfdataset.html");
-
-                        // A `parallel=` set to something other than True is a
-                        // deliberate choice; only insert when it is absent.
-                        if parallel_val.is_none()
-                            && let Some((at, sep)) =
-                                parser::kwarg_insertion_point(call_node, source)
-                        {
-                            diag = diag.with_fix(Fix::insert(
-                                &file.source,
-                                at,
-                                format!("{sep}parallel=True"),
-                                "add parallel=True",
-                            ));
-                        }
-                        diags.push(diag);
-                    }
-                }
-
-                // XR009 — apply_ufunc with dask="allowed"
-                8 if !config.is_disabled("XR009") => {
-                    if let Some(call_node) = query
-                        .capture_index_for_name("xr_apply_ufunc_call")
-                        .and_then(|i| m.nodes_for_capture_index(i).next())
-                    {
-                        // Only fire when dask= kwarg is explicitly "allowed"
-                        let dask_val = keyword_arg_value(call_node, source, "dask");
-                        let is_allowed = dask_val
-                            .map(|v| {
-                                let trimmed = v.trim_matches('"').trim_matches('\'');
-                                trimmed == "allowed"
-                            })
-                            .unwrap_or(false);
-                        if !is_allowed {
-                            continue;
-                        }
-                        let (line, col) = position(&call_node);
-                        let mut diag = Diagnostic::new(
-                                "XR009",
-                                Severity::Warning,
-                                path,
-                                line,
-                                col,
-                                "`apply_ufunc(..., dask='allowed')` silently falls back to serial NumPy execution on dask arrays; use `dask='parallelized'` for correct distributed operation",
-                            )
-                            .with_suggestion("Replace `dask='allowed'` with `dask='parallelized'` and specify `output_dtypes=[...]`")
-                            .with_fix_hint("apply_ufunc(func, *args, dask=\"parallelized\", output_dtypes=[float])")
-                            .with_url("https://docs.xarray.dev/en/stable/generated/xarray.apply_ufunc.html");
-
-                        // Swap the literal in place, preserving the quote style
-                        // the file already uses.
-                        if let Some(v) = parser::keyword_arg_value_node(call_node, source, "dask") {
-                            let quote = if node_text(&v, source).starts_with('\'') {
-                                '\''
-                            } else {
-                                '"'
-                            };
-                            diag = diag.with_fix(Fix::new(
-                                &file.source,
-                                v.start_byte(),
-                                v.end_byte(),
-                                format!("{quote}parallelized{quote}"),
-                                "use dask=\"parallelized\"",
-                            ));
-                        }
-                        diags.push(diag);
+                            .with_suggestion("For many files, benchmark `parallel=True` with your backend and scheduler. Keep serial opening if preprocessing relies on being run in sequence or concurrency does not help.")
+                            .with_url("https://docs.xarray.dev/en/stable/generated/xarray.open_mfdataset.html"),
+                        );
                     }
                 }
 
                 // XR010 — xr.merge in a for loop
-                9 if !config.is_disabled("XR010") => {
+                8 if !config.is_disabled("XR010") => {
                     if let Some(node) = query
                         .capture_index_for_name("xr_merge_call")
                         .and_then(|i| m.nodes_for_capture_index(i).next())
@@ -557,7 +456,7 @@ impl RuleSet for XarrayRules {
                 }
 
                 // XR011 — to_netcdf without encoding=
-                10 if !config.is_disabled("XR011") => {
+                9 if !config.is_disabled("XR011") => {
                     if let Some(call_node) = query
                         .capture_index_for_name("xr_to_netcdf_call")
                         .and_then(|i| m.nodes_for_capture_index(i).next())
@@ -582,7 +481,7 @@ impl RuleSet for XarrayRules {
                 }
 
                 // XR012 — a pathological literal chunk specification
-                11 if !config.is_disabled("XR012") => {
+                10 if !config.is_disabled("XR012") => {
                     if let Some(call_node) = query
                         .capture_index_for_name("xr_chunkspec_call")
                         .and_then(|i| m.nodes_for_capture_index(i).next())
@@ -643,6 +542,24 @@ impl RuleSet for XarrayRules {
 
         diags
     }
+}
+
+fn mfdataset_may_pass_parallel_positionally(call: tree_sitter::Node<'_>) -> bool {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let positionals = args.named_children(&mut cursor).filter(|arg| {
+        !matches!(
+            arg.kind(),
+            "keyword_argument" | "dictionary_splat" | "comment"
+        )
+    });
+    // The parallel parameter follows nine positional arguments, from `paths`
+    // through `combine`. A splat could supply it even when fewer appear here.
+    positionals
+        .enumerate()
+        .any(|(index, arg)| index == 9 || arg.kind() == "list_splat")
 }
 
 /// The name of the function being called: the attribute for `a.b()`, the bare
@@ -729,6 +646,18 @@ mod tests {
         assert!(!fires(
             "XR001",
             &format!("{IMPORTS}ds = xr.open_dataset('a.nc', chunks='auto')\n")
+        ));
+        assert!(!fires(
+            "XR001",
+            &format!("{IMPORTS}ds = xr.open_dataset('a.nc', chunks=None)\n")
+        ));
+        assert!(!fires(
+            "XR001",
+            &format!("{IMPORTS}ds = xr.open_mfdataset('*.nc')\n")
+        ));
+        assert!(!fires(
+            "XR001",
+            &format!("{IMPORTS}ds = custom.open_dataset('a.nc')\n")
         ));
     }
 
@@ -819,19 +748,35 @@ mod tests {
     }
 
     #[test]
-    fn xr009_apply_ufunc_dask_allowed() {
+    fn xr008_leaves_explicit_or_unknown_parallel_settings_alone() {
+        for call in [
+            "xr.open_mfdataset(paths, parallel=False)",
+            "xr.open_mfdataset(paths, parallel=setting)",
+            "xr.open_mfdataset(paths, **opts)",
+            "xr.open_mfdataset(paths, *opts)",
+            "xr.open_mfdataset(paths, None, None, 'no_conflicts', None, None, 'all', 'different', 'by_coords', False)",
+            "custom.open_mfdataset(paths)",
+        ] {
+            assert!(!fires("XR008", &format!("{IMPORTS}{call}\n")), "{call}");
+        }
         assert!(fires(
-            "XR009",
-            &format!("{IMPORTS}r = xr.apply_ufunc(f, ds, dask='allowed')\n")
+            "XR008",
+            "from xarray import open_mfdataset\nopen_mfdataset(paths)\n"
         ));
-        assert!(!fires(
-            "XR009",
-            &format!("{IMPORTS}r = xr.apply_ufunc(f, ds, dask='parallelized')\n")
-        ));
-        assert!(!fires(
-            "XR009",
-            &format!("{IMPORTS}r = xr.apply_ufunc(f, ds)\n")
-        ));
+    }
+
+    #[test]
+    fn xr001_and_xr008_are_advisory() {
+        let parsed = parse_source(format!(
+            "{IMPORTS}xr.open_dataset('a.nc')\nxr.open_mfdataset('*.nc')\n"
+        ))
+        .unwrap();
+        let diags = XarrayRules::check(&parsed, "analysis.py", &Config::default());
+        for rule in ["XR001", "XR008"] {
+            let diag = diags.iter().find(|d| d.rule_id == rule).unwrap();
+            assert!(diag.fix.is_none(), "{diag:?}");
+            assert!(diag.suggestion.is_some(), "{diag:?}");
+        }
     }
 
     #[test]

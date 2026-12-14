@@ -58,9 +58,8 @@
 ) @np_chained_index
 
 
-; NP006 — np.matrix() is deprecated since NumPy 1.16 and will be removed.
-; np.matrix has surprising elementwise vs matrix multiplication semantics;
-; use np.ndarray (np.array) for all new code.
+; NP006 — NumPy discourages np.matrix(). Its operators and shapes differ
+; from ndarray, so migration requires reviewing uses of the matrix.
 (call
   function: [
     (attribute
@@ -73,7 +72,8 @@
 ) @np_matrix_call
 
 
-; NP007a — DataFrame.applymap() is deprecated since pandas 2.1; use .map() instead.
+; NP007a — pandas deprecated .applymap() in 2.1 and removed it in 3.0.
+; Rust requires a known pandas receiver before suggesting .map().
 (call
   function: (attribute
     attribute: (identifier) @np_applymap_attr

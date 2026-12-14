@@ -5,6 +5,10 @@ name: Release
 on:
   push:
     tags: ["v*"]
+    branches: ["release/v1.3.2-validation"]
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -36,7 +40,7 @@ jobs:
             artifact: xray-linux-aarch64
             cross: true
 
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             artifact: xray-macos-arm64
 
@@ -85,9 +89,139 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}
 
+  validate-candidate:
+    name: Candidate smoke (${{ matrix.asset }})
+    if: github.ref_type == 'branch'
+    needs: build-release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            asset: xray-linux-x86_64
+          - os: ubuntu-24.04-arm
+            asset: xray-linux-aarch64
+          - os: macos-15
+            asset: xray-macos-arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ runner.temp }}/candidate
+
+      - name: Smoke-test the staged binary
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: |
+          binary="$RUNNER_TEMP/candidate/$ASSET"
+          chmod +x "$binary"
+          file "$binary"
+          test "$("$binary" --version)" = 'xray 1.3.2'
+          "$binary" --no-cache --format json tests/fixtures/clean.py > "$RUNNER_TEMP/clean.json"
+          status=0
+          "$binary" --no-cache --format json tests/fixtures/pandas_bad.py > "$RUNNER_TEMP/findings.json" || status=$?
+          test "$status" = 1
+          python3 -c 'import json,sys; clean,findings=(json.load(open(p)) for p in sys.argv[1:]); assert clean["summary"]["total"] == 0; assert any(d["rule_id"] == "PD002" for d in findings["diagnostics"])' "$RUNNER_TEMP/clean.json" "$RUNNER_TEMP/findings.json"
+
+      - name: Serve the candidate artifact to the checked-in installer
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: |
+          shim="$RUNNER_TEMP/rc-download"
+          mkdir -p "$shim"
+          cat > "$shim/curl" <<'BASH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          expected="https://github.com/greensh16/xray-cs/releases/download/v1.3.2/${XRAY_CANDIDATE_ASSET}"
+          if [[ "$#" != 4 || "$1" != '-sSfL' || "$2" != "$expected" || "$3" != '-o' ]]; then
+            echo 'Unexpected candidate download request' >&2
+            exit 1
+          fi
+          cp "$RUNNER_TEMP/candidate/$XRAY_CANDIDATE_ASSET" "$4"
+          BASH
+          chmod +x "$shim/curl"
+          echo "$shim" >> "$GITHUB_PATH"
+          echo "XRAY_CANDIDATE_ASSET=$ASSET" >> "$GITHUB_ENV"
+
+      - name: Composite Action with default scan inputs
+        id: action_default
+        uses: ./
+        continue-on-error: true
+        with:
+          xray-version: v1.3.2
+
+      - name: Check default severity gate and report
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.action_default.outcome }}
+        run: |
+          test "$OUTCOME" = 'failure'
+          python3 -c 'import json; results=json.load(open("xray-results.sarif"))["runs"][0]["results"]; assert any(r["ruleId"] == "PD002" and r["level"] == "error" for r in results); assert any(r.get("properties", {}).get("notebookCell") for r in results)'
+
+      - name: Composite Action with a selected fixture
+        id: action_fixture
+        uses: ./
+        with:
+          xray-version: v1.3.2
+          paths: tests/fixtures/pandas_bad.py
+          fail-on: never
+
+      - name: Check Action outputs and installed binary
+        shell: bash
+        env:
+          REPORT: ${{ steps.action_fixture.outputs.sarif-file }}
+          COUNT: ${{ steps.action_fixture.outputs.issues-found }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          test "$(xray --version)" = 'xray 1.3.2'
+          cmp "$(command -v xray)" "$RUNNER_TEMP/candidate/$ASSET"
+          test "$REPORT" = "$GITHUB_WORKSPACE/xray-results.sarif"
+          python3 -c 'import json,os; rs=json.load(open(os.environ["REPORT"]))["runs"][0]["results"]; assert len(rs) == int(os.environ["COUNT"]) > 0; assert any(r["ruleId"] == "PD002" for r in rs); assert all("fixes" not in r for r in rs); print(f"Verified Action report: {len(rs)} findings")'
+
+      - name: Save x86-64 Action report for real upload
+        if: matrix.asset == 'xray-linux-x86_64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-sarif
+          path: xray-results.sarif
+          if-no-files-found: error
+
+  verify-sarif:
+    name: Real GitHub Code Scanning upload
+    if: github.ref_type == 'branch'
+    needs: validate-candidate
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-sarif
+      - name: Upload xray report to Code Scanning
+        id: upload
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: xray-results.sarif
+          category: xray-v1.3.2-validation
+          wait-for-processing: true
+      - name: Record upload ID
+        shell: bash
+        env:
+          SARIF_ID: ${{ steps.upload.outputs.sarif-id }}
+        run: |
+          test -n "$SARIF_ID"
+          echo "SARIF upload ID: $SARIF_ID" | tee -a "$GITHUB_STEP_SUMMARY"
+
   # ── GitHub Release ────────────────────────────────────────────────────────────
   release:
     name: Create GitHub Release
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-22.04
     needs: [build-release]
     permissions:

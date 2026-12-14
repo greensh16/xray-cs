@@ -9,6 +9,38 @@ xray uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Moved GitHub CI and release builds to `macos-15`. The composite Action works
+  with omitted configuration on macOS Bash 3.2 and installs into `RUNNER_TEMP`.
+- SARIF reports use valid rule-level documentation links and advisory hints.
+  Notebook cell locations are reported separately from the notebook artifact,
+  and SARIF never suggests a cell-relative edit to the raw JSON file.
+- Retired XR009 and DK007. `dask="allowed"` is appropriate for Dask-aware
+  functions, and Dask's `from_array` already defaults to automatic chunks.
+  Auto-fix refuses non-UTF-8 input to preserve the original bytes.
+- Made XR001, XR008, NP004, NP006, and NP007 advisory. Their former edits
+  could change array types, scheduling, numeric semantics, or supported
+  pandas versions. `xray fix` and `--fix` remain available and report no edits.
+  JSON and SARIF preserve review guidance, and cache format v5 invalidates
+  older reports that could still advertise an edit.
+- XR001 focuses on single-dataset opens with no chunk choice. Multi-file opens
+  already use Dask, and explicit chunk choices are respected. XR008 respects
+  explicit and forwarded `parallel` arguments. NP007's `applymap` guidance
+  requires a known pandas receiver and identifies the pandas 2.1+ replacement.
+- A scan fails when an explicit file is missing or a selected notebook cannot
+  be read. Git diff scans handle Unicode and whitespace in filenames, and
+  `--stats` can display long Unicode paths.
+- Child configs override parent severity settings regardless of rule ID case.
+  Aliased `dask_setup` imports preserve topology detection.
+- Default scans include notebooks. Notebook receiver bindings carry across
+  cells in document order, and path-scoped rules use the notebook's real path.
+- Watch mode applies batch path filters on saves and accepts quoted globs.
+  LSP respects the workspace root, `--config`, and relative per-file ignores.
+- JOB001 requires explicit worker and thread counts. JOB003 warns about memory
+  risk for xarray `open_dataset` calls without Dask chunks, and JOB005 no
+  longer confuses a positive worker count with `-1`.
+
 ## [1.3.1] — 2026-09-23
 
 ### Added

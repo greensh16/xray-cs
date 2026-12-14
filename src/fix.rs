@@ -1,15 +1,8 @@
 //! Mechanical source rewrites for auto-fix-eligible rules.
 //!
-//! A [`Fix`] is a single byte-range replacement computed by the rule that
-//! emitted the diagnostic. Fixes are deliberately narrow: every one currently
-//! shipped is an intra-line edit (insert a keyword argument, rename an
-//! attribute), because a rewrite that spans statements cannot be verified
-//! syntactically and a linter that silently produces invalid Python is worse
-//! than one that only advises.
-//!
-//! Rules whose "fix" would be a structural rewrite — NP002's
-//! accumulate-in-a-list transformation, for instance — stay suggestion-only.
-//! See `fix_eligible` in `src/explain.rs`.
+//! A [`Fix`] is a single byte-range replacement attached to a diagnostic.
+//! Built-in rules are advisory until an edit can be shown to preserve
+//! behavior under the supported library versions and execution modes.
 
 use crate::diagnostic::Diagnostic;
 use serde::{Deserialize, Serialize};
@@ -20,16 +13,8 @@ use serde::{Deserialize, Serialize};
 /// `fix_eligible` from this list, and a test pins every `ExplainEntry` to it,
 /// so a rule cannot advertise a fix it does not implement.
 ///
-/// Deliberately absent:
-/// - **NP002** — the accumulate-in-a-list rewrite spans statements and cannot
-///   be verified syntactically; a wrong rewrite here silently changes results.
-/// - **XR006** — `to_array(dim=…)` needs a dimension *name*, which is a
-///   modelling decision, not a mechanical one.
-/// - **IO006** — swapping `engine="scipy"` for `"netcdf4"` requires a package
-///   the environment may not have.
-pub const FIXABLE_RULES: &[&str] = &[
-    "XR001", "XR008", "XR009", "DK007", "NP004", "NP006", "NP007",
-];
+/// No built-in rules meet that bar at present.
+pub const FIXABLE_RULES: &[&str] = &[];
 
 /// Can `xray fix` rewrite this rule's findings?
 pub fn is_fixable(rule_id: &str) -> bool {
@@ -131,11 +116,16 @@ pub fn apply(source: &str, diags: &[Diagnostic]) -> FixOutcome {
     let mut out = source.to_string();
     let mut applied = 0usize;
     let mut skipped = 0usize;
-    // Lowest byte touched so far; a fix must end at or before this.
+    // Lowest byte touched so far; a fix must end at or before this. Two
+    // edits at the same start also conflict, even if one is an insertion.
     let mut floor = usize::MAX;
 
     for fix in fixes {
-        if fix.end_byte > floor || fix.start_byte > fix.end_byte || fix.end_byte > out.len() {
+        if fix.end_byte > floor
+            || fix.start_byte == floor
+            || fix.start_byte > fix.end_byte
+            || fix.end_byte > out.len()
+        {
             skipped += 1;
             continue;
         }
@@ -171,10 +161,8 @@ pub fn restore_line_endings(original_raw: &str, fixed: &str) -> String {
 
 /// Render a minimal unified-style diff of the lines a fix touched.
 ///
-/// Deliberately not a general diff: every shipped fix is an intra-line edit, so
-/// the changed lines can be identified exactly rather than inferred. If a fix
-/// ever changes the line count, this says so instead of printing something
-/// misleading.
+/// Prints line-by-line replacements for edits that preserve the line count.
+/// Reports a line-count change separately.
 pub fn render_diff(path: &str, outcome: &FixOutcome) -> String {
     let before: Vec<&str> = outcome.original.lines().collect();
     let after: Vec<&str> = outcome.fixed.lines().collect();
@@ -226,6 +214,19 @@ mod tests {
         let o = apply(src, &d);
         assert_eq!(o.fixed, "f(a, b)\ng(c, d)");
         assert_eq!(o.applied, 2);
+    }
+
+    #[test]
+    fn insertions_at_the_same_offset_conflict() {
+        let source = "f(a,)";
+        let diags = [
+            diag_with(source, 4, 4, " b=True"),
+            diag_with(source, 4, 4, " c=True"),
+        ];
+        let result = apply(source, &diags);
+        assert_eq!(result.fixed, "f(a, b=True)");
+        assert_eq!(result.applied, 1);
+        assert_eq!(result.skipped_overlapping, 1);
     }
 
     #[test]

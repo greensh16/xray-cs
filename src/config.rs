@@ -71,7 +71,7 @@ pub struct Config {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PathsConfig {
-    /// Glob patterns to include.  Defaults to `["**/*.py"]`.
+    /// Glob patterns to include. Defaults to Python files and notebooks.
     #[serde(default = "default_include_globs")]
     pub include: Vec<String>,
 
@@ -97,7 +97,7 @@ impl Default for PathsConfig {
 }
 
 fn default_include_globs() -> Vec<String> {
-    vec!["**/*.py".to_string()]
+    vec!["**/*.py".to_string(), "**/*.ipynb".to_string()]
 }
 
 // ── domain configs ────────────────────────────────────────────────────────────
@@ -246,6 +246,17 @@ impl Config {
             .with_context(|| format!("Cannot read config: {}", path.display()))?;
         let mut child: toml::Value = toml::from_str(&raw)
             .with_context(|| format!("Cannot parse config: {}", path.display()))?;
+
+        // Normalize each layer before merging so case variants of the same
+        // rule cannot survive as separate keys and later collide.
+        if let Some(toml::Value::Table(overrides)) = child.get_mut("severity_overrides") {
+            for (id, severity) in std::mem::take(overrides) {
+                let id = id.to_ascii_uppercase();
+                if overrides.insert(id.clone(), severity).is_some() {
+                    anyhow::bail!("{}: duplicate severity override for {id}", path.display());
+                }
+            }
+        }
 
         let parent_ref = child
             .get("extends")
@@ -538,12 +549,43 @@ exclude = ["child/generated/**"]
         .unwrap();
         std::fs::write(
             &child,
-            "extends = \"parent.toml\"\n[paths]\ninclude = [\"**/*.py\"]\n[xarray]\nvalues_access_is_error = false\n",
+            "extends = \"parent.toml\"\n[paths]\ninclude = [\"**/*.py\", \"**/*.ipynb\"]\n[xarray]\nvalues_access_is_error = false\n",
         )
         .unwrap();
 
         let cfg = Config::from_file(&child).unwrap();
-        assert_eq!(cfg.paths.include, vec!["**/*.py"]);
+        assert_eq!(cfg.paths.include, default_include_globs());
         assert!(!cfg.xarray.values_access_is_error);
+    }
+
+    #[test]
+    fn inherited_severity_keys_are_case_insensitive() {
+        let dir = config_tmpdir("severity-layer-case");
+        std::fs::write(
+            dir.join("base.toml"),
+            "[severity_overrides]\nNP003 = \"error\"\nxr001 = \"warning\"\n",
+        )
+        .unwrap();
+        let path = dir.join("xray.toml");
+        std::fs::write(
+            &path,
+            "extends = \"base.toml\"\n[severity_overrides]\nnp003 = \"HINT\"\n",
+        )
+        .unwrap();
+        let cfg = Config::from_file(&path).unwrap();
+        assert_eq!(cfg.severity_overrides.len(), 2);
+        assert_eq!(cfg.severity_overrides["NP003"], "hint");
+        assert_eq!(cfg.severity_overrides["XR001"], "warning");
+        std::fs::write(
+            &path,
+            "[severity_overrides]\nNP003=\"hint\"\nnp003=\"error\"\n",
+        )
+        .unwrap();
+        assert!(
+            Config::from_file(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate severity override for NP003")
+        );
     }
 }
