@@ -8,7 +8,7 @@
 //! Import context is accumulated across all cells so that `import xarray` in
 //! cell 1 correctly gates xarray rules in cell 5.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rayon::prelude::*;
 use serde_json::Value;
 
@@ -57,8 +57,10 @@ pub fn parse_notebook(path: &str) -> Result<Vec<NotebookCell>> {
             continue;
         }
         code_cell_index += 1;
-        let cleaned = strip_magics(&extract_cell_source(&cell["source"]));
         let label = format!("{path}:cell[{code_cell_index}]");
+        let source = extract_cell_source(&cell["source"])
+            .with_context(|| format!("invalid source in {label}"))?;
+        let cleaned = strip_magics(&source);
         pending.push((code_cell_index, label, cleaned));
     }
 
@@ -68,23 +70,17 @@ pub fn parse_notebook(path: &str) -> Result<Vec<NotebookCell>> {
     // order, which keeps diagnostics and the merge below deterministic.
     let mut notebook_cells: Vec<NotebookCell> = pending
         .into_par_iter()
-        .filter_map(
-            |(index, label, cleaned)| match parser::parse_source(cleaned.clone()) {
-                Ok(parsed) => Some(NotebookCell {
-                    index,
-                    label,
-                    source: cleaned,
-                    parsed,
-                }),
-                Err(e) => {
-                    // A cell that fails to parse (e.g. a syntax error) is skipped
-                    // with a warning rather than aborting the whole notebook.
-                    eprintln!("xray: could not parse {label}: {e}");
-                    None
-                }
-            },
-        )
-        .collect();
+        .map(|(index, label, cleaned)| {
+            let parsed = parser::parse_source(cleaned.clone())
+                .with_context(|| format!("could not parse {label}"))?;
+            Ok(NotebookCell {
+                index,
+                label,
+                source: cleaned,
+                parsed,
+            })
+        })
+        .collect::<Result<_>>()?;
 
     // A notebook is one namespace: `import xarray as xr` in cell 1 must gate
     // the xarray rules *and* resolve `xr.` receivers in cell 5. Merging is
@@ -107,18 +103,20 @@ pub fn parse_notebook(path: &str) -> Result<Vec<NotebookCell>> {
             );
             merged.merge_from(&contextual);
         }
+        let mut previous = None;
         for cell in &mut notebook_cells {
-            let imports = merged.clone();
             // Bindings classify assignment origins using the import table.
             // They were initially built while parsing this cell in isolation,
             // so rebuild them now that aliases from the other cells are known.
-            let bindings = Bindings::build(
+            let bindings = Bindings::build_with_previous(
                 cell.parsed.tree.root_node(),
                 cell.parsed.source.as_bytes(),
-                &imports,
+                &merged,
+                previous,
             );
-            cell.parsed.imports = imports;
+            cell.parsed.imports = merged.clone();
             cell.parsed.bindings = bindings;
+            previous = Some(&cell.parsed.bindings);
         }
     }
 
@@ -130,15 +128,11 @@ pub fn parse_notebook(path: &str) -> Result<Vec<NotebookCell>> {
 /// Extract the source string from a cell's `"source"` field, which can be
 /// either a plain string (some nbformat versions) or an array of line strings
 /// (standard nbformat 4).
-fn extract_cell_source(val: &Value) -> String {
+fn extract_cell_source(val: &Value) -> Option<String> {
     match val {
-        Value::String(s) => s.clone(),
-        Value::Array(lines) => lines
-            .iter()
-            .filter_map(|v| v.as_str())
-            .collect::<Vec<_>>()
-            .join(""),
-        _ => String::new(),
+        Value::String(s) => Some(s.clone()),
+        Value::Array(lines) => lines.iter().map(Value::as_str).collect::<Option<String>>(),
+        _ => None,
     }
 }
 
@@ -189,12 +183,18 @@ mod tests {
     #[test]
     fn extract_cell_source_handles_array() {
         let val: Value = serde_json::json!(["import numpy\n", "x = 1\n"]);
-        assert_eq!(extract_cell_source(&val), "import numpy\nx = 1\n");
+        assert_eq!(
+            extract_cell_source(&val).as_deref(),
+            Some("import numpy\nx = 1\n")
+        );
     }
 
     #[test]
     fn extract_cell_source_handles_string() {
         let val: Value = serde_json::json!("import numpy\nx = 1\n");
-        assert_eq!(extract_cell_source(&val), "import numpy\nx = 1\n");
+        assert_eq!(
+            extract_cell_source(&val).as_deref(),
+            Some("import numpy\nx = 1\n")
+        );
     }
 }

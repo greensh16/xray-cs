@@ -5,10 +5,8 @@ use tree_sitter::{Query, QueryCursor};
 use crate::{
     config::Config,
     diagnostic::{Diagnostic, RuleMeta, Severity},
-    fix::Fix,
     parser::{
-        ParsedFile, call_is_from, is_inside_loop, keyword_arg_present_or_unknown,
-        keyword_arg_value_node, node_text, position,
+        ParsedFile, call_is_from, is_inside_loop, keyword_arg_value_node, node_text, position,
     },
 };
 
@@ -95,7 +93,7 @@ impl RuleSet for DaskRules {
                 id: "DK007",
                 name: "from-array-without-chunks",
                 severity: Severity::Warning,
-                description: "da.from_array() called without chunks= — creates a single-chunk array that defeats dask parallelism",
+                description: "Retired: from_array accepts positional chunks and defaults to automatic chunking",
             },
             RuleMeta {
                 id: "DK008",
@@ -280,49 +278,8 @@ impl RuleSet for DaskRules {
                     }
                 }
 
-                // DK007 — da.from_array() without chunks=
-                6 if !config.is_disabled("DK007") => {
-                    if let Some(call_node) = query
-                        .capture_index_for_name("dk_from_array_call")
-                        .and_then(|i| m.nodes_for_capture_index(i).next())
-                    {
-                        // Only fire for dask's from_array, resolved through the
-                        // file's import aliases — the old hard-coded `da`/`dask`
-                        // receiver check missed `import dask.array as dsa`.
-                        if !call_is_from(call_node, source, &file.imports, "dask") {
-                            continue;
-                        }
-                        if !keyword_arg_present_or_unknown(call_node, source, "chunks") {
-                            let (line, col) = position(&call_node);
-                            let mut diag = Diagnostic::new(
-                                    "DK007",
-                                    Severity::Warning,
-                                    path,
-                                    line,
-                                    col,
-                                    "`da.from_array()` called without `chunks=` — creates a single monolithic chunk; no parallelism is possible",
-                                )
-                                .with_suggestion("Add `chunks=` matching your array shape, e.g. `chunks=(1000, 1000)` or `chunks='auto'`")
-                                .with_fix_hint("da.from_array(arr, chunks=\"auto\")")
-                                .with_url("https://docs.dask.org/en/stable/array-creation.html");
-
-                            if let Some((at, sep)) =
-                                crate::parser::kwarg_insertion_point(call_node, source)
-                            {
-                                diag = diag.with_fix(Fix::insert(
-                                    &file.source,
-                                    at,
-                                    format!("{sep}chunks=\"auto\""),
-                                    "add chunks=\"auto\"",
-                                ));
-                            }
-                            diags.push(diag);
-                        }
-                    }
-                }
-
                 // DK008 — .rechunk() in a for loop
-                7 if !config.is_disabled("DK008") => {
+                6 if !config.is_disabled("DK008") => {
                     if let Some(node) = query
                         .capture_index_for_name("dk_rechunk_call")
                         .and_then(|i| m.nodes_for_capture_index(i).next())
@@ -347,7 +304,7 @@ impl RuleSet for DaskRules {
                 }
 
                 // DK009 — da.concatenate() in a for loop
-                8 if !config.is_disabled("DK009") => {
+                7 if !config.is_disabled("DK009") => {
                     if let Some(node) = query
                         .capture_index_for_name("dk_concatenate_call")
                         .and_then(|i| m.nodes_for_capture_index(i).next())
@@ -377,7 +334,7 @@ impl RuleSet for DaskRules {
                 }
 
                 // DK010 — .rechunk() to a pathological literal chunk
-                9 if !config.is_disabled("DK010") => {
+                8 if !config.is_disabled("DK010") => {
                     if let Some(call_node) = query
                         .capture_index_for_name("dk_rechunk_spec_call")
                         .and_then(|i| m.nodes_for_capture_index(i).next())
@@ -409,7 +366,7 @@ impl RuleSet for DaskRules {
                 }
 
                 // DK011 — dask_setup's threaded I/O topology with NetCDF.
-                10 if !config.is_disabled("DK011") && file.imports.dask_setup_uses_io() => {
+                9 if !config.is_disabled("DK011") && file.imports.dask_setup_uses_io() => {
                     if let Some(call_node) = query
                         .capture_index_for_name("dk_dask_setup_open_call")
                         .and_then(|i| m.nodes_for_capture_index(i).next())
@@ -578,25 +535,6 @@ mod tests {
         assert!(fires(
             "DK006",
             &format!("{IMPORTS}x = arr.persist().compute()\n")
-        ));
-    }
-
-    #[test]
-    fn dk007_from_array_without_chunks_resolves_aliases() {
-        assert!(fires("DK007", &format!("{IMPORTS}x = da.from_array(v)\n")));
-        assert!(!fires(
-            "DK007",
-            &format!("{IMPORTS}x = da.from_array(v, chunks=10)\n")
-        ));
-        // An unconventional alias must still resolve to dask.
-        assert!(fires(
-            "DK007",
-            "import dask.array as dsa\nx = dsa.from_array(v)\n"
-        ));
-        // A same-named method on an unrelated object must not.
-        assert!(!fires(
-            "DK007",
-            &format!("{IMPORTS}x = helper.from_array(v)\n")
         ));
     }
 

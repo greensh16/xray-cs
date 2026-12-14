@@ -1,4 +1,4 @@
-; XR001 — open_dataset / open_mfdataset called without chunks= keyword argument.
+; XR001 — open_dataset called without a chunks= keyword argument.
 ; We capture the entire call so Rust can inspect its argument_list for a
 ; "chunks" keyword_argument child.
 (call
@@ -7,8 +7,8 @@
     (attribute attribute: (identifier) @fn_attr)
   ]
   arguments: (argument_list) @args
-  (#match? @fn_bare "^open_(mf)?dataset$")
-  (#match? @fn_attr "^open_(mf)?dataset$")
+  (#eq? @fn_bare "open_dataset")
+  (#eq? @fn_attr "open_dataset")
 ) @xr_open_call
 
 
@@ -94,10 +94,8 @@
 ) @xr_concat_call
 
 
-; XR008 — open_mfdataset without parallel=True.
-; open_mfdataset opens many files serially by default; parallel=True uses
-; dask.delayed to open files concurrently, which can be orders of magnitude
-; faster on large ensembles. We capture the call; Rust checks for parallel=.
+; XR008 — open_mfdataset using the default serial open.
+; Rust checks whether the caller supplied parallel explicitly.
 (call
   function: [
     (attribute
@@ -108,23 +106,6 @@
     (#eq? @xr_mfdataset_bare "open_mfdataset")
   ]
 ) @xr_mfdataset_call
-
-
-; XR009 — apply_ufunc with dask="allowed".
-; dask="allowed" silently falls back to serial execution when dask is not
-; installed or when arrays are not dask-backed. Use dask="parallelized" for
-; correct distributed operation. We capture the call; Rust inspects the
-; dask= kwarg value.
-(call
-  function: [
-    (attribute
-      attribute: (identifier) @xr_apply_ufunc_attr
-      (#eq? @xr_apply_ufunc_attr "apply_ufunc")
-    )
-    (identifier) @xr_apply_ufunc_bare
-    (#eq? @xr_apply_ufunc_bare "apply_ufunc")
-  ]
-) @xr_apply_ufunc_call
 
 
 ; XR010 — xr.merge() inside a loop.

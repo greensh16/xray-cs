@@ -14,15 +14,27 @@
 
 use crate::{config::Config, parser, rules, runner};
 use serde_json::{Value, json};
-use std::io::{self, BufRead, BufWriter, Write};
+use std::{
+    io::{self, BufRead, BufWriter, Write},
+    path::{Path, PathBuf},
+};
 
 const SERVER_NAME: &str = "xray";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Run the LSP server loop on stdin/stdout until `exit` is received.
-/// Config is loaded once from the working directory at startup.
 pub fn run_lsp() {
-    let config = Config::from_dir(".").unwrap_or_default();
+    if let Err(error) = run_lsp_with_config(None) {
+        eprintln!("xray: {error}");
+    }
+}
+
+/// When provided, the CLI config overrides discovery in the LSP workspace.
+pub fn run_lsp_with_config(config_path: Option<&Path>) -> anyhow::Result<()> {
+    let explicit = config_path.map(Config::from_file).transpose()?;
+    let cwd = std::env::current_dir()?;
+    let mut root = cwd.clone();
+    let mut discovered = Config::default();
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -45,6 +57,10 @@ pub fn run_lsp() {
         match method {
             // ── Lifecycle ────────────────────────────────────────────────────
             "initialize" => {
+                root = workspace_root(params).unwrap_or_else(|| cwd.clone());
+                if explicit.is_none() {
+                    discovered = Config::from_dir(&root.to_string_lossy())?;
+                }
                 let response = json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -82,27 +98,32 @@ pub fn run_lsp() {
 
             // ── Document sync ─────────────────────────────────────────────────
             "textDocument/didOpen" => {
-                let uri = params["textDocument"]["uri"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
+                let uri = params["textDocument"]["uri"].as_str().unwrap_or("");
                 let text = params["textDocument"]["text"]
                     .as_str()
                     .unwrap_or("")
                     .to_string();
-                let diags = lint_text(text, &uri, &config);
-                let notif = publish_diagnostics_notification(&uri, diags);
+                let path = uri_to_path(uri);
+                let diags = lint_parsed(
+                    parser::parse_source(text),
+                    path.as_deref().unwrap_or(uri),
+                    &root,
+                    explicit.as_ref().unwrap_or(&discovered),
+                );
+                let notif = publish_diagnostics_notification(uri, diags);
                 write_message(&mut writer, &notif.to_string());
             }
 
             "textDocument/didSave" => {
-                let uri = params["textDocument"]["uri"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
-                if let Some(path) = uri_to_path(&uri) {
-                    let diags = lint_path(&path, &config);
-                    let notif = publish_diagnostics_notification(&uri, diags);
+                let uri = params["textDocument"]["uri"].as_str().unwrap_or("");
+                if let Some(path) = uri_to_path(uri) {
+                    let diags = lint_parsed(
+                        parser::parse_file(&path),
+                        &path,
+                        &root,
+                        explicit.as_ref().unwrap_or(&discovered),
+                    );
+                    let notif = publish_diagnostics_notification(uri, diags);
                     write_message(&mut writer, &notif.to_string());
                 }
             }
@@ -135,6 +156,7 @@ pub fn run_lsp() {
             }
         }
     }
+    Ok(())
 }
 
 // ── JSON-RPC framing ──────────────────────────────────────────────────────────
@@ -188,26 +210,19 @@ fn write_message(writer: &mut impl Write, json: &str) {
 
 // ── diagnostics ───────────────────────────────────────────────────────────────
 
-fn lint_text(text: String, uri: &str, config: &Config) -> Vec<Value> {
-    match parser::parse_source(text) {
-        Ok(parsed) => {
-            let mut diags = rules::run_all(&parsed, uri, config);
-            runner::apply_config_filters(&mut diags, config);
-            xray_diags_to_lsp(diags, &parsed.source)
-        }
-        Err(_) => vec![],
-    }
-}
-
-fn lint_path(path: &str, config: &Config) -> Vec<Value> {
-    match parser::parse_file(path) {
-        Ok(parsed) => {
-            let mut diags = rules::run_all(&parsed, path, config);
-            runner::apply_config_filters(&mut diags, config);
-            xray_diags_to_lsp(diags, &parsed.source)
-        }
-        Err(_) => vec![],
-    }
+fn lint_parsed(
+    parsed: anyhow::Result<parser::ParsedFile>,
+    path: &str,
+    root: &Path,
+    config: &Config,
+) -> Vec<Value> {
+    let Ok(parsed) = parsed else {
+        return vec![];
+    };
+    let relative = runner::project_relative_path(path, root);
+    let mut diags = rules::run_all_with_context(&parsed, path, config, None, relative.as_ref());
+    runner::apply_config_filters(&mut diags, config);
+    xray_diags_to_lsp(diags, &parsed.source)
 }
 
 fn xray_diags_to_lsp(diags: Vec<crate::diagnostic::Diagnostic>, source: &str) -> Vec<Value> {
@@ -219,7 +234,9 @@ fn xray_diags_to_lsp(diags: Vec<crate::diagnostic::Diagnostic>, source: &str) ->
             // LSP lines are 0-based and character offsets are UTF-16 code
             // units by default; tree-sitter reports UTF-8 byte columns.
             let line = d.line.saturating_sub(1) as u32;
-            let col = utf16_column(&source_lines, d.line, d.column);
+            let line_text = source_lines.get(line as usize).copied().unwrap_or("");
+            let col = utf16_column(line_text, d.column);
+            let end = line_text.encode_utf16().count() as u32;
 
             let severity_code: u32 = match d.severity {
                 Severity::Error => 1,
@@ -231,7 +248,7 @@ fn xray_diags_to_lsp(diags: Vec<crate::diagnostic::Diagnostic>, source: &str) ->
                 "range": {
                     "start": { "line": line, "character": col },
                     // End at EOL — we don't track token end positions
-                    "end":   { "line": line, "character": 999 }
+                    "end":   { "line": line, "character": end }
                 },
                 "severity": severity_code,
                 "code": d.rule_id,
@@ -250,10 +267,7 @@ fn xray_diags_to_lsp(diags: Vec<crate::diagnostic::Diagnostic>, source: &str) ->
 }
 
 /// Convert a 1-based tree-sitter byte column to a 0-based LSP UTF-16 column.
-fn utf16_column(lines: &[&str], line: usize, column: usize) -> u32 {
-    let Some(line_text) = lines.get(line.saturating_sub(1)) else {
-        return 0;
-    };
+fn utf16_column(line_text: &str, column: usize) -> u32 {
     let mut byte = column.saturating_sub(1).min(line_text.len());
     while !line_text.is_char_boundary(byte) {
         byte = byte.saturating_sub(1);
@@ -273,6 +287,15 @@ fn publish_diagnostics_notification(uri: &str, diagnostics: Vec<Value>) -> Value
 }
 
 // ── URI helpers ───────────────────────────────────────────────────────────────
+
+fn workspace_root(params: &Value) -> Option<PathBuf> {
+    let uri_path = |uri: &Value| uri.as_str().and_then(uri_to_path).map(PathBuf::from);
+    params["workspaceFolders"]
+        .as_array()
+        .and_then(|folders| folders.iter().find_map(|folder| uri_path(&folder["uri"])))
+        .or_else(|| uri_path(&params["rootUri"]))
+        .or_else(|| params["rootPath"].as_str().map(PathBuf::from))
+}
 
 /// Convert a `file://` URI to a filesystem path.
 /// Returns `None` for non-file URIs (e.g. `untitled:`, `git://`).
@@ -406,5 +429,15 @@ mod tests {
         let d = Diagnostic::new("NP003", Severity::Hint, "f.py", 2, 11, "msg");
         let lsp = xray_diags_to_lsp(vec![d], source);
         assert_eq!(lsp[0]["range"]["start"]["character"], 9);
+    }
+
+    #[test]
+    fn lsp_range_end_uses_actual_utf16_line_length() {
+        use crate::diagnostic::{Diagnostic, Severity};
+        let source = format!("{}😎x\n", "a".repeat(1_000));
+        let diag = Diagnostic::new("NP003", Severity::Hint, "f.py", 1, 1_005, "msg");
+        let lsp = xray_diags_to_lsp(vec![diag], &source);
+        assert_eq!(lsp[0]["range"]["start"]["character"], 1_002);
+        assert_eq!(lsp[0]["range"]["end"]["character"], 1_003);
     }
 }

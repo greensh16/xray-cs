@@ -21,16 +21,15 @@
 ) @job_cluster_call
 
 
-; 1 — a dataset being opened. JOB003 pairs a memory request against one of
-; these left unchunked.
+; 1 — a single dataset being opened. JOB003 checks whether it uses Dask chunks.
 (call
   function: [
     (attribute
       attribute: (identifier) @job_open_attr
-      (#match? @job_open_attr "^(open_dataset|open_mfdataset)$")
+      (#eq? @job_open_attr "open_dataset")
     )
     (identifier) @job_open_bare
-    (#match? @job_open_bare "^(open_dataset|open_mfdataset)$")
+    (#eq? @job_open_bare "open_dataset")
   ]
   arguments: (argument_list) @job_open_args
 ) @job_open_call
@@ -41,6 +40,7 @@
 (keyword_argument
   name: (identifier) @job_njobs_name
   value: (unary_operator
+    operator: "-"
     argument: (integer) @job_njobs_value
   )
   (#match? @job_njobs_name "^(n_jobs|max_workers)$")

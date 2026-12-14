@@ -12,9 +12,9 @@ inputs:
   paths:
     description: >
       Python files or glob patterns to lint (space-separated).
-      Defaults to all Python files recursively.
+      Defaults to the configured include paths, or Python files and notebooks recursively.
     required: false
-    default: '**/*.py'
+    default: ''
 
   min-severity:
     description: >
@@ -72,33 +72,7 @@ runs:
       env:
         INPUT_XRAY_VERSION: ${{ inputs.xray-version }}
       run: |
-        set -euo pipefail
-        VERSION="$INPUT_XRAY_VERSION"
-
-        if [[ "$VERSION" == "latest" ]]; then
-          VERSION=$(curl -sSfL \
-            https://api.github.com/repos/greensh16/xray-cs/releases/latest \
-            | grep '"tag_name"' | head -1 | cut -d'"' -f4)
-        fi
-
-        # Asset names must match .github/workflows/release.yml exactly:
-        # bare binaries, one per platform.
-        OS=$(uname -s)
-        ARCH=$(uname -m)
-        case "${OS}-${ARCH}" in
-          Linux-x86_64)            ASSET="xray-linux-x86_64" ;;
-          Linux-aarch64|Linux-arm64) ASSET="xray-linux-aarch64" ;;
-          Darwin-arm64)            ASSET="xray-macos-arm64" ;;
-          *)
-            echo "::error::Unsupported runner platform: ${OS} ${ARCH}"
-            exit 1 ;;
-        esac
-
-        URL="https://github.com/greensh16/xray-cs/releases/download/${VERSION}/${ASSET}"
-        echo "Downloading xray ${VERSION} from ${URL}"
-        curl -sSfL "$URL" -o /usr/local/bin/xray
-        chmod +x /usr/local/bin/xray
-        xray --version
+        bash "$GITHUB_ACTION_PATH/scripts/install-action.sh"
 
     # ── Run xray ──────────────────────────────────────────────────────────────
     - name: Run xray

@@ -77,22 +77,6 @@
 ) @dk_persist_then_compute
 
 
-; DK007 — da.from_array() without chunks= keyword argument.
-; from_array without chunks= creates a single-chunk array (the whole array in
-; one partition), defeating the purpose of Dask — the graph runs serially and
-; may OOM on large arrays. Always specify chunks= explicitly.
-(call
-  function: [
-    (attribute
-      attribute: (identifier) @dk_from_array_attr
-      (#eq? @dk_from_array_attr "from_array")
-    )
-    (identifier) @dk_from_array_bare
-    (#eq? @dk_from_array_bare "from_array")
-  ]
-) @dk_from_array_call
-
-
 ; DK008 — .rechunk() call inside a loop.
 ; rechunk() triggers a full graph materialisation and re-partition on each
 ; iteration — O(n) rechunks are almost always a design smell. Rechunk once

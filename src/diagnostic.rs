@@ -41,12 +41,10 @@ pub struct Diagnostic {
     pub column: usize,
     pub message: String,
     pub suggestion: Option<String>,
-    /// Concrete, copy-paste-ready code fix (auto-fix eligible rules only).
-    /// e.g. `chunks="auto"` or `np.sqrt(arr)`.  Omitted from JSON when None.
+    /// Example change for the reader to review. Omitted from JSON when None.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_hint: Option<String>,
-    /// A mechanical edit `xray fix` can apply. Present only for rules whose
-    /// rewrite is verifiable syntactically — see `src/fix.rs`.
+    /// A machine-applicable edit. See the built-in eligibility list in `src/fix.rs`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix: Option<Fix>,
     /// Docs link for this finding. Owned rather than `&'static str` so a
@@ -154,7 +152,7 @@ impl FileResults {
 pub struct RunResults {
     /// One entry per file that was successfully parsed and linted.
     pub files: Vec<FileResults>,
-    /// Every path xray attempted, including ones that failed to parse.
+    /// Paths selected for linting in this run.
     pub paths: Vec<String>,
 }
 

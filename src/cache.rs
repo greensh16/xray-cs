@@ -59,7 +59,7 @@ pub const CACHE_FILE: &str = ".xray-cache";
 
 /// Bumped when the on-disk shape or cached diagnostic semantics change. An
 /// older or newer version is treated as a miss, not an error.
-const CACHE_FORMAT_VERSION: u32 = 3;
+const CACHE_FORMAT_VERSION: u32 = 5;
 
 #[derive(Serialize, Deserialize)]
 struct CacheFile {
@@ -433,6 +433,37 @@ mod tests {
         // Different size — the cheapest of the two stamps to change reliably.
         std::fs::write(&file, "x = 1\ny = 2\n").unwrap();
         assert!(Cache::load(&dir, &cfg, None).get(&path).is_none());
+    }
+
+    #[test]
+    fn old_cache_entries_cannot_restore_disabled_fixes() {
+        let dir = tmpdir("retired-fixes");
+        let file = dir.join("f.py");
+        std::fs::write(&file, "x = 1\n").unwrap();
+        let path = file.to_str().unwrap();
+        let cfg = Config::default();
+        let mut cache = Cache::load(&dir, &cfg, None);
+        cache.insert(
+            path,
+            &[
+                diag("XR009", 1),
+                diag("NP006", 1).with_fix(Fix::insert("x = 1\n", 0, "# ", "old edit")),
+            ],
+            false,
+        );
+        cache.save();
+
+        let cache_path = dir.join(CACHE_FILE);
+        let mut contents: CacheFile =
+            serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+        for version in [3, 4] {
+            contents.format_version = version;
+            std::fs::write(&cache_path, serde_json::to_vec(&contents).unwrap()).unwrap();
+            assert!(
+                Cache::load(&dir, &cfg, None).get(path).is_none(),
+                "cache v{version}"
+            );
+        }
     }
 
     #[test]

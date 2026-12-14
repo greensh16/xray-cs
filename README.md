@@ -29,7 +29,7 @@ Or download a pre-built binary from the [releases page](https://github.com/green
 no Rust toolchain needed, which is usually what you want on a login node:
 
 ```bash
-curl -L https://github.com/greensh16/xray-cs/releases/download/v1.3.1/xray-linux-x86_64 \
+curl -fL https://github.com/greensh16/xray-cs/releases/latest/download/xray-linux-x86_64 \
   -o ~/.local/bin/xray && chmod +x ~/.local/bin/xray
 ```
 
@@ -45,7 +45,7 @@ curl -L https://github.com/greensh16/xray-cs/releases/download/v1.3.1/xray-linux
 xray                          # lint every .py and .ipynb in the project
 xray src/analysis.py          # a single file
 xray --job run.sh analysis.py # also cross-check the Slurm/PBS resource request
-xray fix src/                 # apply the mechanical fixes, printing a diff
+xray fix --dry-run src/       # preview eligible edits (built-in rules are advisory)
 xray --diff HEAD~1            # only files changed since the last commit
 xray --watch                  # re-lint on save
 XRAY_WATCH_POLL=1 xray --watch  # polling fallback for NFS/Lustre
@@ -81,8 +81,9 @@ conflicting `parallel=True` rewrite.
 
 ## Rules
 
-**48 rules** across six library domains plus the HPC job-script domain, and one
-cross-domain check. All IDs are stable.
+**46 active rules** across six library domains plus the HPC job-script domain,
+and one cross-domain check. XR009 and DK007 are retired and remain valid IDs
+in existing configurations and suppressions.
 
 | Domain | IDs | Covers |
 |--------|-----|--------|
@@ -95,8 +96,8 @@ cross-domain check. All IDs are stable.
 | **JOB** | JOB001–JOB005 | Allocation vs. what the Python actually does — **opt-in**, needs `--job` |
 | — | XR000 | A suppression comment that suppressed nothing |
 
-Seven rules carry a mechanical rewrite (`xray fix`): XR001, XR008, XR009, DK007,
-NP004, NP006, NP007.
+Built-in rules currently offer guidance for manual review. The `xray fix`
+command and `--fix` flag remain available and report zero edits.
 
 → **[Rule reference](https://github.com/greensh16/xray-cs/wiki/Rule-Reference)** —
 every rule with rationale, examples and severities. `xray rules` prints the same
@@ -132,7 +133,7 @@ Run `xray init` for an annotated template covering every section.
 
 | Page | |
 |------|---|
-| [Rule reference](https://github.com/greensh16/xray-cs/wiki/Rule-Reference) | All 48 rules, rationale and examples |
+| [Rule reference](https://github.com/greensh16/xray-cs/wiki/Rule-Reference) | Rule rationale and examples |
 | [HPC job script rules](https://github.com/greensh16/xray-cs/wiki/Job-Rules) | `--job` — checking `#SBATCH` / `#PBS` against your Python |
 | [Configuration](https://github.com/greensh16/xray-cs/wiki/Configuration) | Full `xray.toml` schema, env vars, CLI reference |
 | [Suppressions](https://github.com/greensh16/xray-cs/wiki/Suppressions) | Silencing a rule for a line, file, path or project |

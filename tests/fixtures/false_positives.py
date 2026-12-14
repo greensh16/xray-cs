@@ -52,7 +52,7 @@ def corner(grid):
     return grid[0][1]
 
 
-# XR001 / DK007 — the keyword may be supplied through **kwargs
+# XR001 — the keyword may be supplied through **kwargs
 OPTS = {"chunks": "auto"}
 
 

@@ -30,8 +30,8 @@ use crate::{
     diagnostic::{Diagnostic, RuleMeta, Severity},
     job::{JobScript, format_bytes},
     parser::{
-        ParsedFile, has_keyword_arg, keyword_arg_present_or_unknown, keyword_arg_value, node_text,
-        position,
+        ParsedFile, call_is_from, has_dictionary_splat, has_keyword_arg, keyword_arg_value,
+        node_text, position,
     },
 };
 
@@ -52,7 +52,7 @@ struct PythonFacts {
     /// A dask cluster construction: its `n_workers=` literal if there was one,
     /// whether `threads_per_worker=` was set, and where it is.
     cluster: Option<ClusterFact>,
-    /// Every `open_dataset` / `open_mfdataset` left without `chunks=`.
+    /// Every xarray `open_dataset` that does not request Dask chunks.
     unchunked_opens: Vec<(usize, usize, String)>,
     /// Every unbounded pool: `n_jobs=-1`, or a `Pool()` with no worker count.
     unbounded_pools: Vec<(usize, usize, String)>,
@@ -88,8 +88,8 @@ impl JobRules {
             RuleMeta {
                 id: "JOB003",
                 name: "memory-request-unchunked-read",
-                severity: Severity::Error,
-                description: "A memory request paired with an unchunked open_dataset/open_mfdataset — the OOM is predictable before the job is queued",
+                severity: Severity::Warning,
+                description: "A memory limit paired with an xarray open_dataset that does not request Dask chunks",
             },
             RuleMeta {
                 id: "JOB004",
@@ -149,12 +149,11 @@ fn job001(
     let (Some(cpus), Some(cluster)) = (job.cpus.as_ref(), facts.cluster.as_ref()) else {
         return;
     };
-    let Some(n_workers) = cluster.n_workers else {
+    let (Some(n_workers), Some(threads)) = (cluster.n_workers, cluster.threads_per_worker) else {
         return;
     };
-    // The cluster's real core appetite is workers × threads-per-worker; dask
-    // defaults threads_per_worker to one core each when unset.
-    let threads = cluster.threads_per_worker.unwrap_or(1);
+    // LocalCluster derives missing thread counts from the host CPU count.
+    // Only compare sizes when both counts are explicit.
     let used = n_workers.saturating_mul(threads);
     if used == cpus.value {
         return;
@@ -260,18 +259,18 @@ fn job003(
         out.push(
             Diagnostic::new(
                 "JOB003",
-                Severity::Error,
+                Severity::Warning,
                 path,
                 *line,
                 *column,
                 format!(
-                    "`{fn_name}()` without `chunks=` loads eagerly, and {} caps this job at {} — the read either fits or the job is killed, with nothing in between",
+                    "`{fn_name}()` is not using Dask chunks, and {} caps this job at {} — materializing a large result may exceed the allocation",
                     job.path,
                     format_bytes(mem.value)
                 ),
             )
             .with_suggestion(
-                "Pass `chunks=` (or `chunks=\"auto\"`) so the read stays lazy and dask streams it within the allocation",
+                "For large reads, consider selecting a subset before loading or choosing Dask chunks sized for the allocation",
             )
             .with_fix_hint("chunks=\"auto\"")
             .with_url("https://github.com/greensh16/xray-cs/wiki/Job-Rules#job003"),
@@ -397,7 +396,8 @@ fn collect_facts(file: &ParsedFile) -> PythonFacts {
                 });
             }
 
-            // An open_dataset / open_mfdataset left unchunked.
+            // A single-dataset read without Dask chunks. open_mfdataset
+            // creates Dask arrays by default.
             1 => {
                 let Some(call) = capture(query, m, "job_open_call") else {
                     continue;
@@ -405,10 +405,13 @@ fn collect_facts(file: &ParsedFile) -> PythonFacts {
                 let Some(name) = callee_name(call, source) else {
                     continue;
                 };
-                if !matches!(name, "open_dataset" | "open_mfdataset") {
+                if name != "open_dataset" || !call_is_from(call, source, &file.imports, "xarray") {
                     continue;
                 }
-                if keyword_arg_present_or_unknown(call, source, "chunks") {
+                if has_dictionary_splat(call)
+                    || keyword_arg_value(call, source, "chunks")
+                        .is_some_and(|value| value != "None")
+                {
                     continue;
                 }
                 let (line, column) = position(&call);
@@ -524,7 +527,7 @@ mod tests {
         assert!(fires(
             "JOB001",
             SLURM_48,
-            "from dask.distributed import LocalCluster\ncluster = LocalCluster(n_workers=4)\n",
+            "from dask.distributed import LocalCluster\ncluster = LocalCluster(n_workers=4, threads_per_worker=1)\n",
         ));
         // 48 workers × 1 thread matches 48 cores exactly.
         assert!(!fires(
@@ -546,14 +549,21 @@ mod tests {
         assert!(!fires(
             "JOB001",
             "#SBATCH --cpus-per-task=$NCPUS\n",
-            "from dask.distributed import LocalCluster\ncluster = LocalCluster(n_workers=4)\n",
+            "from dask.distributed import LocalCluster\ncluster = LocalCluster(n_workers=4, threads_per_worker=1)\n",
         ));
         // Nor is a computed worker count.
         assert!(!fires(
             "JOB001",
             SLURM_48,
-            "from dask.distributed import LocalCluster\ncluster = LocalCluster(n_workers=int(os.environ['N']))\n",
+            "from dask.distributed import LocalCluster\ncluster = LocalCluster(n_workers=int(os.environ['N']), threads_per_worker=1)\n",
         ));
+        for args in ["n_workers=4", "n_workers=4, threads_per_worker=threads"] {
+            assert!(!fires(
+                "JOB001",
+                SLURM_48,
+                &format!("from dask.distributed import LocalCluster\nLocalCluster({args})\n"),
+            ));
+        }
     }
 
     #[test]
@@ -590,19 +600,31 @@ mod tests {
         assert!(fires(
             "JOB003",
             script,
-            "import xarray as xr\nds = xr.open_mfdataset('era5_*.nc')\n",
+            "import xarray as xr\nds = xr.open_dataset('era5.nc')\n",
         ));
         assert!(!fires(
             "JOB003",
             script,
-            "import xarray as xr\nds = xr.open_mfdataset('era5_*.nc', chunks='auto')\n",
+            "import xarray as xr\nds = xr.open_dataset('era5.nc', chunks='auto')\n",
         ));
         // No memory request, nothing to pair against.
         assert!(!fires(
             "JOB003",
             "#SBATCH --cpus-per-task=4\n",
-            "import xarray as xr\nds = xr.open_mfdataset('era5_*.nc')\n",
+            "import xarray as xr\nds = xr.open_dataset('era5.nc')\n",
         ));
+        for python in [
+            "class Reader:\n    def open_dataset(self, path):\n        return path\nReader().open_dataset('era5.nc')\n",
+            "import xarray as xr\nxr.open_mfdataset('era5_*.nc')\n",
+        ] {
+            assert!(!fires("JOB003", script, python));
+        }
+        let diags = check(
+            script,
+            "import xarray as xr\nxr.open_dataset('era5.nc', chunks=None)\n",
+        );
+        assert_eq!(diags[0].rule_id, "JOB003");
+        assert_eq!(diags[0].severity, Severity::Warning);
     }
 
     #[test]
@@ -671,6 +693,11 @@ mod tests {
             script,
             "from joblib import Parallel\nParallel(n_jobs=4)(tasks)\n",
         ));
+        assert!(!fires(
+            "JOB005",
+            script,
+            "from joblib import Parallel\nParallel(n_jobs=+1)(tasks)\n",
+        ));
     }
 
     #[test]
@@ -698,7 +725,7 @@ mod tests {
     fn disabled_job_rules_do_not_fire() {
         let job = parse_job_source(SLURM_48, "run.sh");
         let parsed = parse_source(
-            "from dask.distributed import LocalCluster\nc = LocalCluster(n_workers=4)\n"
+            "from dask.distributed import LocalCluster\nc = LocalCluster(n_workers=4, threads_per_worker=1)\n"
                 .to_string(),
         )
         .unwrap();

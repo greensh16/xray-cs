@@ -111,7 +111,10 @@ fn main() {
 
         // ── xray lsp ──────────────────────────────────────────────────────────
         Some(cli::XrayCommand::Lsp) => {
-            lsp::run_lsp();
+            if let Err(error) = lsp::run_lsp_with_config(cli.config.as_deref()) {
+                eprintln!("xray: {error}");
+                std::process::exit(2);
+            }
         }
 
         // ── Default: lint files (or watch, or fix) ────────────────────────────

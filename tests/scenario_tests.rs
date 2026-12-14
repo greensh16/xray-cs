@@ -94,6 +94,205 @@ fn rule_ids(report: &Value) -> Vec<&str> {
 }
 
 #[test]
+fn unreadable_inputs_cannot_pass_an_explicit_scan() {
+    if skip_process_scenarios_on_cross_runner() {
+        return;
+    }
+    let dir = ScenarioDir::new("input-errors");
+    dir.write("broken.ipynb", "not JSON");
+    dir.write(
+        "bad-cell.ipynb",
+        r#"{"cells":[{"cell_type":"code","source":[42]}]}"#,
+    );
+    for name in ["missing.py", "broken.ipynb", "bad-cell.ipynb"] {
+        let result = run_xray(
+            dir.path(),
+            &["--format", "json", "--fail-on", "never", name],
+        );
+        assert_eq!(result.status.code(), Some(2), "{name}: {result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains(name));
+        assert!(result.stdout.is_empty());
+    }
+}
+
+#[test]
+fn notebook_default_scan_carries_bindings_and_respects_exact_ignores() {
+    if skip_process_scenarios_on_cross_runner() {
+        return;
+    }
+    let dir = ScenarioDir::new("notebook-paths");
+    let notebook = json!({"cells": [
+        {"cell_type": "code", "source": "import pandas as pd\n"},
+        {"cell_type": "code", "source": "df = pd.DataFrame()\n"},
+        {"cell_type": "code", "source": "df.append(other)\n"},
+    ]});
+    let path = dir.write("src/analysis.ipynb", notebook.to_string());
+    let report = run_json(dir.path(), &["--format", "json"]);
+    assert!(rule_ids(&report).contains(&"PD002"), "{report}");
+    let finding = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["rule_id"] == "PD002")
+        .unwrap();
+    assert_eq!(finding["file"], "src/analysis.ipynb");
+    assert_eq!(finding["cell"], 3);
+
+    dir.write(
+        "xray.toml",
+        "[per_file_ignores]\n\"src/analysis.ipynb\" = [\"PD002\"]\n",
+    );
+    for input in ["src/analysis.ipynb", path.to_str().unwrap()] {
+        let report = run_json(dir.path(), &["--format", "json", input]);
+        assert!(!rule_ids(&report).contains(&"PD002"), "{report}");
+    }
+}
+
+#[test]
+fn diff_scan_checks_unicode_and_whitespace_filenames() {
+    if skip_process_scenarios_on_cross_runner() {
+        return;
+    }
+    let dir = ScenarioDir::new("git-filenames");
+    let paths = ["café.py", " leading space.py", "two\nlines.py"];
+    for path in paths {
+        dir.write(path, "import numpy as np\n");
+    }
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", "--", "."],
+        vec![
+            "-c",
+            "user.name=Xray Tests",
+            "-c",
+            "user.email=tests@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-qm",
+            "baseline",
+        ],
+    ] {
+        let result = Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+    for path in paths {
+        dir.write(path, "import numpy as np\narr = np.zeros(10)\n");
+    }
+    let report = run_json(dir.path(), &["--format", "json", "--diff", "HEAD"]);
+    for path in paths {
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["file"] == path && d["rule_id"] == "NP003"),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn stats_handles_long_unicode_paths() {
+    if skip_process_scenarios_on_cross_runner() {
+        return;
+    }
+    let dir = ScenarioDir::new("unicode-stats");
+    let name = format!("aé{}.py", "x".repeat(47));
+    dir.write(&name, "import numpy as np\na = np.zeros(10)\n");
+    let report = run_json(dir.path(), &["--format", "json", "--stats", &name]);
+    assert!(rule_ids(&report).contains(&"NP003"));
+}
+
+#[test]
+fn fix_refuses_lossy_source_and_leaves_original_bytes() {
+    if skip_process_scenarios_on_cross_runner() {
+        return;
+    }
+    let dir = ScenarioDir::new("fix-encoding");
+    let bytes =
+        b"# coding: latin-1\n# Caf\xe9\nimport xarray as xr\nds = xr.open_dataset('file.nc')\n";
+    let path = dir.write("legacy.py", bytes);
+    let report = run_json(dir.path(), &["--format", "json", "legacy.py"]);
+    let diag = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["rule_id"] == "XR001")
+        .expect("XR001 should still report");
+    assert!(diag.get("fix").is_none());
+    let output = run_xray(dir.path(), &["fix", "legacy.py"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("as UTF-8 for auto-fix"));
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn audited_rules_preserve_source_in_both_fix_modes_and_report_manual_guidance() {
+    if skip_process_scenarios_on_cross_runner() {
+        return;
+    }
+    let dir = ScenarioDir::new("advisory-fixes");
+    let source = r#"import math
+import numpy as np
+import pandas as pd
+import xarray as xr
+
+for x in [8, 16]:
+    print(math.log(x, 2))
+matrix = np.matrix([[1, 2], [3, 4]])
+print(matrix ** 2)
+frame = pd.DataFrame({"a": [1, 2]})
+print(frame.applymap(str))
+ds = xr.open_dataset("input.nc")
+all_ds = xr.open_mfdataset("input*.nc", preprocess=transform)
+"#;
+    let bytes = source.replace('\n', "\r\n");
+    let path = dir.write("analysis.py", &bytes);
+    let audited = ["XR001", "XR008", "NP004", "NP006", "NP007"];
+    let first = run_json(dir.path(), &["--format", "json", "analysis.py"]);
+    let warm = run_json(dir.path(), &["--format", "json", "analysis.py"]);
+    assert_eq!(warm, first);
+    let diagnostics = first["diagnostics"].as_array().unwrap();
+    for id in audited {
+        let finding = diagnostics.iter().find(|d| d["rule_id"] == id).unwrap();
+        assert!(finding["suggestion"].is_string(), "{finding}");
+    }
+    assert!(diagnostics.iter().all(|d| d.get("fix").is_none()));
+
+    let metadata = run_xray(dir.path(), &["rules", "--format", "json"]);
+    assert!(metadata.status.success(), "{metadata:?}");
+    let metadata: Value = serde_json::from_slice(&metadata.stdout).unwrap();
+    let rules = metadata["rules"].as_array().unwrap();
+    for id in audited {
+        let rule = rules.iter().find(|rule| rule["id"] == id).unwrap();
+        assert_eq!(rule["fix_eligible"], false, "{rule}");
+    }
+
+    for (args, summary) in [
+        (
+            &["fix", "--dry-run", "analysis.py"][..],
+            "would apply 0 fix(es)",
+        ),
+        (&["fix", "analysis.py"][..], "applied 0 fix(es)"),
+        (&["--fix", "analysis.py"][..], "applied 0 fix(es)"),
+    ] {
+        let output = run_xray(dir.path(), args);
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(summary), "{stdout}");
+        assert!(!stdout.contains("--- analysis.py"), "{stdout}");
+        assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+    }
+}
+
+#[test]
 fn cache_cold_warm_and_bypassed_runs_are_equivalent() {
     if skip_process_scenarios_on_cross_runner() {
         return;
@@ -290,6 +489,7 @@ fn lsp_open_close_shutdown_session_preserves_unicode_positions() {
     assert_eq!(diagnostic["code"], "NP003");
     assert_eq!(diagnostic["range"]["start"]["line"], 1);
     assert_eq!(diagnostic["range"]["start"]["character"], 9);
+    assert_eq!(diagnostic["range"]["end"]["character"], 25);
 
     send_lsp(
         &mut stdin,
@@ -315,6 +515,100 @@ fn lsp_open_close_shutdown_session_preserves_unicode_positions() {
     let status = guard.child.wait().unwrap();
     guard.finished = true;
     assert!(status.success());
+}
+
+fn file_uri(path: &Path) -> String {
+    let path = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('%', "%25")
+        .replace(' ', "%20");
+    if path.starts_with('/') {
+        format!("file://{path}")
+    } else {
+        format!("file:///{path}")
+    }
+}
+
+#[test]
+fn lsp_config_matches_workspace_paths_and_honors_config_flag() {
+    if skip_process_scenarios_on_cross_runner() {
+        return;
+    }
+    let dir = ScenarioDir::new("lsp-config");
+    let workspace = dir.path().join("workspace with spaces");
+    dir.write(
+        "workspace with spaces/xray.toml",
+        "[per_file_ignores]\n'src/ignored.py' = ['NP003']\n",
+    );
+    let alternate = dir.write("alternate.toml", "disable = ['NP003']\n");
+    let text = "import numpy as np\nx = np.zeros((4, 4))\n";
+    let ignored = dir.write("workspace with spaces/src/ignored.py", text);
+    let other = dir.write("workspace with spaces/src/other.py", text);
+
+    for config_path in [None, Some(alternate.as_path())] {
+        let mut command = Command::new(xray_binary());
+        if let Some(path) = config_path {
+            command.arg("--config").arg(path);
+        }
+        let mut guard = ChildGuard {
+            child: command
+                .arg("lsp")
+                .current_dir(dir.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("LSP server should start"),
+            finished: false,
+        };
+        let mut stdin = guard.child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(guard.child.stdout.take().unwrap());
+
+        send_lsp(
+            &mut stdin,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "rootUri": file_uri(&workspace),
+                "workspaceFolders": [{"uri": file_uri(&workspace), "name": "test"}]
+            }}),
+        );
+        assert_eq!(read_lsp(&mut stdout)["id"], 1);
+
+        for (path, expected_count) in [(&ignored, 0), (&other, usize::from(config_path.is_none()))]
+        {
+            let uri = file_uri(path);
+            for method in ["textDocument/didOpen", "textDocument/didSave"] {
+                let doc = if method == "textDocument/didOpen" {
+                    json!({"uri": uri, "languageId": "python", "version": 1, "text": text})
+                } else {
+                    json!({"uri": uri})
+                };
+                send_lsp(
+                    &mut stdin,
+                    &json!({"jsonrpc": "2.0", "method": method, "params": {"textDocument": doc}}),
+                );
+                let response = read_lsp(&mut stdout);
+                assert_eq!(response["params"]["uri"], uri);
+                assert_eq!(
+                    response["params"]["diagnostics"].as_array().unwrap().len(),
+                    expected_count,
+                    "{method} for {uri} with config {config_path:?}: {response}"
+                );
+            }
+        }
+        send_lsp(
+            &mut stdin,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null}),
+        );
+        assert_eq!(read_lsp(&mut stdout)["id"], 2);
+        send_lsp(
+            &mut stdin,
+            &json!({"jsonrpc": "2.0", "method": "exit", "params": null}),
+        );
+        drop(stdin);
+        let status = guard.child.wait().unwrap();
+        guard.finished = true;
+        assert!(status.success());
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -361,10 +655,31 @@ fn watch_mode_rechecks_a_file_after_a_real_filesystem_event() {
     if skip_process_scenarios_on_cross_runner() {
         return;
     }
+    check_watch_selection(&[]);
+    check_watch_selection(&["watched/in-*.py"]);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_watch_selection(paths: &[&str]) {
     let dir = ScenarioDir::new("watch-event");
-    let source = dir.write("watched/analysis.py", "x = 1\n");
+    let source = dir.write("watched/in-analysis.py", "x = 1\n");
+    let rejected = [
+        "watched/outside.py",
+        "watched/in-excluded.py",
+        "watched/in-ignored.py",
+    ];
+    let bad_source = "import numpy as np\nx = np.zeros((4, 4))\n";
+    for path in rejected {
+        dir.write(path, bad_source);
+    }
+    dir.write(
+        "xray.toml",
+        "[paths]\ninclude = ['watched/in-*.py']\nexclude = ['watched/in-excluded.py']\n",
+    );
+    dir.write(".xrayignore", "watched/in-ignored.py\n");
     let mut child = Command::new(xray_binary())
-        .args(["--watch", "--no-cache", "--format", "json", "watched"])
+        .args(["--watch", "--no-cache", "--format", "json"])
+        .args(paths)
         .current_dir(dir.path())
         .env("XRAY_WATCH_POLL", "1")
         .stdout(Stdio::piped())
@@ -392,6 +707,9 @@ fn watch_mode_rechecks_a_file_after_a_real_filesystem_event() {
     });
     let mut diagnosed = false;
     if ready {
+        for path in rejected {
+            dir.write(path, format!("{bad_source}# saved\n"));
+        }
         for attempt in 0..5 {
             fs::write(
                 &source,
@@ -399,7 +717,8 @@ fn watch_mode_rechecks_a_file_after_a_real_filesystem_event() {
             )
             .unwrap();
             if wait_for_line(&rx, Duration::from_secs(2), |stream, line| {
-                matches!(stream, WatchStream::Stdout) && line.contains("\"rule_id\": \"NP003\"")
+                matches!(stream, WatchStream::Stdout)
+                    && line.contains("\"file\": \"watched/in-analysis.py\"")
             }) {
                 diagnosed = true;
                 break;
@@ -414,6 +733,12 @@ fn watch_mode_rechecks_a_file_after_a_real_filesystem_event() {
     let transcript = transcript.lock().unwrap().join("\n");
     assert!(ready, "watcher never became ready:\n{transcript}");
     assert!(diagnosed, "changed file was not re-linted:\n{transcript}");
+    for path in rejected {
+        assert!(
+            !transcript.contains(path),
+            "watch reported an out-of-scope file {path}:\n{transcript}"
+        );
+    }
 }
 
 #[cfg(unix)]

@@ -46,11 +46,11 @@ fn xr001_open_dataset_without_chunks() {
     let ids: Vec<_> = diags.iter().map(|d| d.rule_id).collect();
     assert!(ids.contains(&"XR001"), "expected XR001 in {ids:?}");
     let xr001: Vec<_> = diags.iter().filter(|d| d.rule_id == "XR001").collect();
-    // Both open_dataset and open_mfdataset should fire
+    // open_mfdataset already uses Dask without an explicit chunks argument.
     assert_eq!(
         xr001.len(),
-        2,
-        "expected 2 XR001 diagnostics (one per open call)"
+        1,
+        "expected XR001 only for open_dataset without chunks"
     );
 }
 
@@ -296,11 +296,11 @@ fn xr001_reports_correct_line() {
     let diags = check_fixture("xarray_bad.py");
     let xr001: Vec<_> = diags.iter().filter(|d| d.rule_id == "XR001").collect();
 
-    // Line 5 in xarray_bad.py: ds = xr.open_dataset("era5.nc")
+    // Line 4 in xarray_bad.py: ds = xr.open_dataset("era5.nc")
     let first_line = xr001[0].line;
     assert_eq!(
-        first_line, 5,
-        "XR001 should point to line 5, got line {first_line}"
+        first_line, 4,
+        "XR001 should point to line 4, got line {first_line}"
     );
 }
 
@@ -525,6 +525,31 @@ fn np007a_applymap_deprecated() {
 }
 
 #[test]
+fn unsafe_numpy_and_pandas_rewrites_remain_advisory() {
+    let source = r#"import math
+import numpy as np
+import pandas as pd
+
+for value in [8, 16]:
+    bits = math.log(value, 2)
+matrix_power = np.matrix([[1, 2], [3, 4]]) ** 2
+df = pd.DataFrame({"a": [1]})
+legacy = df.applymap(str)
+"#;
+    let diags = check_src(source);
+    for id in ["NP004", "NP006", "NP007"] {
+        let diagnostic = diags.iter().find(|d| d.rule_id == id).unwrap();
+        assert!(diagnostic.suggestion.is_some(), "{diagnostic:?}");
+        assert!(diagnostic.fix.is_none(), "{diagnostic:?}");
+        assert!(diagnostic.fix_hint.is_none(), "{diagnostic:?}");
+        assert!(!xray::fix::is_fixable(id), "{id}");
+    }
+    let applymap = diags.iter().find(|d| d.rule_id == "NP007").unwrap();
+    assert!(applymap.suggestion.as_deref().unwrap().contains("2.1"));
+    assert_eq!(fix_source(source), source);
+}
+
+#[test]
 fn np007b_apply_lambda_in_loop() {
     let diags = check_fixture("numpy_bad.py");
     let np007b: Vec<_> = diags
@@ -735,9 +760,9 @@ fn severity_override_promotes_hint_to_error() {
 // ── v0.5: [paths] config section ─────────────────────────────────────────────
 
 #[test]
-fn paths_config_default_include_is_all_python() {
+fn paths_config_defaults_to_python_and_notebooks() {
     let config = Config::default();
-    assert_eq!(config.paths.include, vec!["**/*.py"]);
+    assert_eq!(config.paths.include, vec!["**/*.py", "**/*.ipynb"]);
     assert!(config.paths.exclude.is_empty());
 }
 
@@ -1471,7 +1496,7 @@ fn collect_paths_deeply_nested_glob_matches() {
     }
 }
 
-// ── New rules: XR008–XR011, DK007–DK009 ──────────────────────────────────────
+// ── XR008–XR011, DK008–DK009 ─────────────────────────────────────────────────
 
 #[test]
 fn xr008_open_mfdataset_without_parallel() {
@@ -1507,44 +1532,6 @@ fn xr008_open_dataset_does_not_fire() {
     assert!(
         xr008.is_empty(),
         "XR008 must not fire for open_dataset (only open_mfdataset)"
-    );
-}
-
-#[test]
-fn xr009_apply_ufunc_dask_allowed() {
-    let diags = check_fixture("xarray_bad.py");
-    let xr009: Vec<_> = diags.iter().filter(|d| d.rule_id == "XR009").collect();
-    assert!(
-        !xr009.is_empty(),
-        "expected XR009 for apply_ufunc with dask='allowed'"
-    );
-}
-
-#[test]
-fn xr009_suppressed_when_dask_parallelized() {
-    let source = "import xarray as xr\nimport numpy as np\nresult = xr.apply_ufunc(np.exp, arr, dask='parallelized', output_dtypes=[float])\n".to_string();
-    let parsed = parser::parse_source(source).unwrap();
-    let config = Config::default();
-    let diags = rules::run_all(&parsed, "test.py", &config);
-    let xr009: Vec<_> = diags.iter().filter(|d| d.rule_id == "XR009").collect();
-    assert!(
-        xr009.is_empty(),
-        "XR009 must not fire when dask='parallelized'"
-    );
-}
-
-#[test]
-fn xr009_suppressed_when_no_dask_kwarg() {
-    // apply_ufunc without any dask= kwarg should not fire
-    let source = "import xarray as xr\nimport numpy as np\nresult = xr.apply_ufunc(np.exp, arr)\n"
-        .to_string();
-    let parsed = parser::parse_source(source).unwrap();
-    let config = Config::default();
-    let diags = rules::run_all(&parsed, "test.py", &config);
-    let xr009: Vec<_> = diags.iter().filter(|d| d.rule_id == "XR009").collect();
-    assert!(
-        xr009.is_empty(),
-        "XR009 must not fire when dask= kwarg is absent"
     );
 }
 
@@ -1591,29 +1578,6 @@ fn xr011_suppressed_when_encoding_present() {
     assert!(
         xr011.is_empty(),
         "XR011 must not fire when encoding= is provided"
-    );
-}
-
-#[test]
-fn dk007_from_array_without_chunks() {
-    let diags = check_fixture("dask_bad.py");
-    let dk007: Vec<_> = diags.iter().filter(|d| d.rule_id == "DK007").collect();
-    assert!(
-        !dk007.is_empty(),
-        "expected DK007 for da.from_array without chunks="
-    );
-}
-
-#[test]
-fn dk007_suppressed_when_chunks_present() {
-    let source = "import dask.array as da\nimport numpy as np\narr = da.from_array(np.ones((1000, 1000)), chunks=(100, 100))\n".to_string();
-    let parsed = parser::parse_source(source).unwrap();
-    let config = Config::default();
-    let diags = rules::run_all(&parsed, "test.py", &config);
-    let dk007: Vec<_> = diags.iter().filter(|d| d.rule_id == "DK007").collect();
-    assert!(
-        dk007.is_empty(),
-        "DK007 must not fire when chunks= is provided"
     );
 }
 
@@ -1722,9 +1686,7 @@ fn missing_keyword_rules_respect_kwargs_splat() {
     // `xr.open_dataset(path, **OPTS)` may well set chunks=; xray cannot know.
     let diags = check_fixture("false_positives.py");
     assert!(
-        diags
-            .iter()
-            .all(|d| d.rule_id != "XR001" && d.rule_id != "DK007"),
+        diags.iter().all(|d| d.rule_id != "XR001"),
         "rules must not claim a keyword is missing when **kwargs is forwarded"
     );
 }
@@ -2047,78 +2009,30 @@ fn fix_source(source: &str) -> String {
 }
 
 #[test]
-fn fixing_the_bad_fixture_reproduces_the_fixed_fixture() {
-    let bad = std::fs::read_to_string("tests/fixtures/fix_bad.py").unwrap();
-    let expected = std::fs::read_to_string("tests/fixtures/fix_fixed.py").unwrap();
-    assert_eq!(fix_source(&bad), expected);
+fn xr009_leaves_dask_native_cumulative_sum_unchanged() {
+    let source = r#"import dask.array as da
+import xarray as xr
+
+data = xr.DataArray(da.ones(8, chunks=4), dims="time")
+result = xr.apply_ufunc(lambda a: a.cumsum(axis=-1), data, dask="allowed")
+"#;
+    assert!(ids_of(&check_src(source), "XR009").is_empty());
+    assert_eq!(fix_source(source), source);
+    assert!(!xray::fix::is_fixable("XR009"));
 }
 
 #[test]
-fn the_fixed_fixture_reports_none_of_the_fixed_rules() {
-    let diags = check_fixture("fix_fixed.py");
-    for id in xray::fix::FIXABLE_RULES {
-        assert!(
-            !diags.iter().any(|d| d.rule_id == *id),
-            "{id} still fires on the fixed fixture: {diags:?}"
-        );
-    }
-}
+fn dk007_leaves_positional_and_automatic_chunks_unchanged() {
+    let source = r#"import dask.array as da
+import numpy as np
 
-#[test]
-fn fixes_are_idempotent() {
-    let bad = std::fs::read_to_string("tests/fixtures/fix_bad.py").unwrap();
-    let once = fix_source(&bad);
-    assert_eq!(
-        fix_source(&once),
-        once,
-        "a second pass changed the file again"
-    );
-}
-
-#[test]
-fn every_fix_produces_a_parseable_file() {
-    // A fix that yields invalid Python is worse than no fix at all.
-    let bad = std::fs::read_to_string("tests/fixtures/fix_bad.py").unwrap();
-    let fixed = fix_source(&bad);
-    let parsed = parser::parse_source(fixed).unwrap();
-    assert!(
-        !parsed.tree.root_node().has_error(),
-        "fixed source does not parse cleanly"
-    );
-}
-
-#[test]
-fn keyword_insertion_handles_empty_and_trailing_comma_arguments() {
-    let out = fix_source(
-        "import xarray as xr\n\
-         a = xr.open_dataset()\n\
-         b = xr.open_dataset('x.nc',)\n\
-         c = xr.open_dataset('y.nc')\n",
-    );
-    assert!(out.contains("open_dataset(chunks=\"auto\")"), "{out}");
-    assert!(
-        out.contains("open_dataset('x.nc', chunks=\"auto\")"),
-        "{out}"
-    );
-    assert!(
-        out.contains("open_dataset('y.nc', chunks=\"auto\")"),
-        "{out}"
-    );
-}
-
-#[test]
-fn np004_fix_uses_this_files_numpy_binding() {
-    // `np.sqrt` would be a NameError in a file that imported numpy plainly.
-    let out = fix_source(
-        "import math\nimport numpy\narr = numpy.arange(4, dtype=numpy.float32)\nx = math.sqrt(arr)\n",
-    );
-    assert!(out.contains("numpy.sqrt(arr)"), "{out}");
-}
-
-#[test]
-fn xr009_fix_preserves_the_files_quote_style() {
-    let out = fix_source("import xarray as xr\nc = xr.apply_ufunc(len, d, dask='allowed')\n");
-    assert!(out.contains("dask='parallelized'"), "{out}");
+data = np.ones((64, 64), dtype=float)
+positional = da.from_array(data, (16, 16))
+automatic = da.from_array(data)
+"#;
+    assert!(ids_of(&check_src(source), "DK007").is_empty());
+    assert_eq!(fix_source(source), source);
+    assert!(!xray::fix::is_fixable("DK007"));
 }
 
 #[test]
@@ -2286,10 +2200,10 @@ fn clean_fixture_has_no_chunk_findings() {
 // ── HPC job scripts (v1.2) ────────────────────────────────────────────────────
 
 #[test]
-fn job_fixture_fires_every_per_file_job_rule() {
+fn job_fixture_flags_uncapped_threads_unchunked_reads_and_unbounded_pools() {
     let diags = check_job_fixture("job_bad.py", "job_bad.sh");
     let ids = rule_ids(&diags);
-    for rule in ["JOB001", "JOB002", "JOB003", "JOB005"] {
+    for rule in ["JOB002", "JOB003", "JOB005"] {
         assert!(ids.contains(&rule), "expected {rule} in {ids:?}");
     }
 }
@@ -2363,7 +2277,7 @@ fn every_current_rule_is_listed_and_explained() {
             "{rule} has no `xray explain` entry"
         );
     }
-    // 48 library/job rules, plus cross-domain XR000.
+    // 46 active library/job rules, two retired IDs, plus cross-domain XR000.
     assert_eq!(meta.len(), 49, "rule count changed: {ids:?}");
 }
 
@@ -2393,6 +2307,21 @@ for item in items:
         !ids.contains(&"XR008"),
         "XR008 must not recommend parallel NetCDF reads under io mode: {ids:?}"
     );
+}
+
+#[test]
+fn aliased_dask_setup_io_workload_uses_the_same_advice() {
+    let source = r#"
+from dask_setup import setup_dask_client as setup
+import xarray as xr
+
+client, cluster, tmp = setup(workload_type="io")
+ds = xr.open_mfdataset("era5_*.nc", engine="netcdf4", chunks="auto")
+"#;
+    let diags = check_src(source);
+    assert_eq!(ids_of(&diags, "DK011").len(), 1);
+    assert!(ids_of(&diags, "XR008").is_empty());
+    assert_eq!(fix_source(source), source);
 }
 
 // ── notebooks ─────────────────────────────────────────────────────────────────

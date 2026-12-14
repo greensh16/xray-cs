@@ -47,7 +47,7 @@ const TEMPLATE: &str = r#"# xray.toml — HPC scientific Python linter configura
 # Control which files are linted when you run bare `xray` with no path arguments.
 # [paths]
 # Files to include (glob patterns).  Default: all .py files recursively.
-# include = ["**/*.py"]
+# include = ["**/*.py", "**/*.ipynb"]
 #
 # Files to exclude (glob patterns).  Applied after include.
 # exclude = ["tests/fixtures/**", "**/vendor/**", "**/generated_*.py"]
